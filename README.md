@@ -9,7 +9,105 @@
 
 > 这是从个人自用项目导出的脱敏版本。人名「林晓」、Gitee 域名 `gitee.example.com`、各类 ID 和内网地址都是占位值，部署前要按「接入自己的环境」一节换成你自己的。
 
+## 技术栈
+
+| 层 | 选型 | 说明 |
+| --- | --- | --- |
+| 语言与运行时 | Python 3.12+ | 单进程、多线程，线程之间只通过数据库通信 |
+| 第三方依赖 | `lark-oapi` | 飞书长连接与 REST；这是唯一的运行时依赖 |
+| 存储 | SQLite（WAL 模式） | 标准库 `sqlite3`，每行存一份 JSON，一个文件 `state/person-bot.db` |
+| HTTP 服务 | 标准库 `http.server`（`ThreadingHTTPServer`） | 只监听 127.0.0.1，承载后台页面、后台接口和 `pb` 回调 |
+| 前端 | Vue 3.5.13 + Element Plus 2.9.1 | 文件已放在 `person_bot/web/vendor/`，浏览器直接加载，没有构建步骤 |
+| 会话托管 | tmux | router 一个常驻会话，每张工单一个 worker 会话 |
+| AI 编程 CLI | Claude Code、Codex、dsh-TUI | 通过 `person_bot/agents/` 的适配层接入，按工单类型在后台配置 |
+| 消息卡片 | 飞书 CardKit 流式卡片 | 进度和答案边生成边更新 |
+| 代码托管 | Gitee（经 `gcode` 命令行） | 查仓库、克隆、开 PR、PR 评论回流 |
+| 进程托管 | bash + nohup 守护循环 | `bin/person-bot`，异常退出 10 秒后重启 |
+| 测试 | pytest | 页面相关的少数用例需要 Node.js，没有时自动跳过 |
+
+## 技术组件
+
+运行时由下面这些部件组成。代码目录与职责的对应关系见后面的「模块」表。
+
+| 组件 | 形态 | 作用 |
+| --- | --- | --- |
+| 收件与准入 | 服务内线程 | 飞书长连接收消息、历史补收，去重后按白名单和群设置决定进不进研判 |
+| 研判队列与 Relay | 服务内线程 | 把待研判的消息拼成候选卡片，保序粘贴进 router 会话并确认送达 |
+| router | tmux 常驻 CLI 会话 | 只做路由：接不接、哪类工单、标题和确认语 |
+| 工单 | 数据库里的状态机 | 一件事一张工单，记录输入、派工、报告和结束原因 |
+| 执行器 | 服务内线程 | 管槽位、准备工作目录、拼提示词、拉起和巡检 worker |
+| worker | 每张工单一个 tmux CLI 会话 | 查代码、答问题、改代码开 PR、总结群聊 |
+| `pb` | 零依赖命令行客户端 | router 和 worker 用它经本机 HTTP 回调服务（接单、进度、汇报） |
+| 副作用队列 | 数据库表 + 服务内线程 | 启动、投递、取消、克隆先落库再执行，重启后可续 |
+| 出站队列与卡片同步 | 数据库表 + 服务内线程 | 把确认语、结果和卡片更新发到飞书或 PR，失败重试，按幂等键去重 |
+| PR 轮询 | 服务内线程 | 把绑定 PR 上的新评论当作消息送回同一张工单 |
+| 后台 | 本机网页 | 待处理、工单、对话摘要、统计、配置、演练场 |
+| 配置版本 | 数据库表 | 每次保存生成一个版本，可回滚 |
+
 ## 架构
+
+### 架构图
+
+```mermaid
+flowchart TB
+    subgraph EXT["外部"]
+        FS["飞书群 / 私聊"]
+        GT["Gitee PR"]
+    end
+
+    subgraph SVC["person-bot 服务（单进程 Python）"]
+        direction TB
+        IN["收件 intake<br/>去重、扇出、接续、恢复"]
+        GATE["准入 gate<br/>白名单、@、群接收方式"]
+        EV["研判 evals + Relay<br/>候选卡片"]
+        TK["工单 tickets"]
+        EFF["副作用队列 effects"]
+        EX["执行器 executor<br/>槽位、工作目录、提示词"]
+        OUT["出站 outbox<br/>流式卡片 cardsync"]
+        API["本机 HTTP<br/>pb 回调 / 后台接口"]
+        DB[("SQLite<br/>state/person-bot.db")]
+    end
+
+    subgraph TMUX["tmux 会话"]
+        RT["router<br/>常驻 CLI，只路由"]
+        WK["worker<br/>每张工单一个 CLI"]
+    end
+
+    subgraph RES["worker 可用的资源"]
+        CODE["本机代码目录 / worktree"]
+        DOC["飞书文档"]
+        ENV["可访问的环境（SSH）"]
+    end
+
+    WEB["后台页面<br/>Vue 3 + Element Plus"]
+
+    FS -- "长连接 + 历史补收" --> IN
+    GT -- "PR 评论轮询" --> IN
+    IN --> GATE --> EV
+    IN -- "工单话题上的后续消息" --> TK
+    EV -- "粘贴候选卡片" --> RT
+    RT -- "pb route / reply" --> API
+    API --> TK
+    TK --> EFF --> EX
+    EX -- "拉起、投递" --> WK
+    WK -- "pb ack / step / answer / report" --> API
+    WK --> CODE
+    WK --> DOC
+    WK --> ENV
+    WK -- "gcode 开 PR" --> GT
+    TK --> OUT
+    OUT -- "卡片、消息" --> FS
+    OUT -- "PR 评论" --> GT
+    WEB <--> API
+    IN -.- DB
+    TK -.- DB
+    EFF -.- DB
+    OUT -.- DB
+```
+
+服务里的各个线程不直接互相调用，都读写同一个 SQLite；router 和 worker 是独立的 CLI 进程，只通过 `pb` 回调服务。
+
+### 处理流程
 
 ```
  飞书群 / 私聊                    Gitee（gitee.example.com）
