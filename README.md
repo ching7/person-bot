@@ -1,48 +1,142 @@
-# person-bot
+<p align="center">
+  <img src="person_bot/web/logo.png" width="120" alt="person-bot">
+</p>
 
-跑在自己电脑上的飞书值班助手。它在飞书里接同事的请求，交给本机的 AI 编程 CLI（Claude Code、Codex 等）去查代码、答问题、改代码开 PR、总结群聊，再把结果回到原来的群或私聊。
+<h1 align="center">person-bot</h1>
 
-- 单进程 Python 服务，唯一的第三方依赖是 `lark-oapi`，数据都在本机 SQLite。
-- 每张工单是一个 tmux 会话，随时可以 attach 进去接管。
-- 自带本机后台页面（Vue 3 + Element Plus，已内置，无需构建）。
-- 设计参照 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（下称 superagent）的领域模型与分工。
+<p align="center">跑在自己电脑上的飞书值班助手：把同事的请求交给本机的 AI 编程 CLI 处理</p>
 
-> 这是从个人自用项目导出的脱敏版本。人名「林晓」、Gitee 域名 `gitee.example.com`、各类 ID 和内网地址都是占位值，部署前要按「接入自己的环境」一节换成你自己的。
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/python-3.12%2B-blue.svg" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg" alt="Platform: macOS">
+</p>
 
-## 技术栈
+person-bot 在飞书里接同事的请求，交给本机的 AI 编程 CLI（Claude Code、Codex、dsh-TUI）去查代码、答问题、改代码开 PR、总结群聊，再把结果回到原来的群或私聊。它的架构基于 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（下称 superagent），执行端换成了 tmux 加多种 CLI。
 
-| 层 | 选型 | 说明 |
+> [!NOTE]
+> 这个仓库是从个人自用项目导出的脱敏版本。人名「林晓」、Gitee 域名 `gitee.example.com`、各类 ID 和内网地址都是占位值，域名和 ID 目前还是代码里的常量。直接克隆下来跑不起来，要先按[接入自己的环境](#接入自己的环境)替换。
+
+## 目录
+
+- [特性](#特性)
+- [与 superagent 的关系](#与-superagent-的关系)
+- [快速开始](#快速开始)
+- [接入自己的环境](#接入自己的环境)
+- [架构](#架构)
+- [技术栈](#技术栈)
+- [技术组件](#技术组件)
+- [后台](#后台)
+- [运维](#运维)
+- [开发](#开发)
+- [时间线](#时间线)
+- [已知边界](#已知边界)
+- [参与贡献](#参与贡献)
+- [许可](#许可)
+- [致谢](#致谢)
+
+## 特性
+
+- **三类工单**：编码（排查、改代码、开 PR）、问答（只读查代码和文档）、群总结。
+- **router 只路由，worker 做技术判断**：router 决定接不接、哪类工单、标题和确认语；在哪个仓库干、怎么查、怎么改由 worker 自己判断。
+- **多种 CLI**：router 和每类 worker 用哪个 CLI、模型、思考强度在后台配置，新增一种 CLI 只需写一个适配器文件。
+- **随时接管**：router 和每张工单都是 tmux 会话，`tmux attach` 进去就能直接对话。
+- **流式卡片**：处理过程和答案在一张飞书卡片上原地更新，不刷屏。
+- **PR 评论回流**：编码工单绑定 PR 后，PR 上的新评论会像飞书消息一样送回同一个 worker。
+- **重启可续**：启动、投递、发消息都先落库再执行，按幂等键去重；tmux 会话独立于服务，重启后重新接上。
+- **本机后台**：待处理、工单、对话摘要、统计、配置和演练场，只监听 127.0.0.1。
+- **依赖少**：单进程 Python 服务，运行时只依赖 `lark-oapi`，数据都在本机 SQLite。
+
+## 与 superagent 的关系
+
+superagent 是 DSH（DeepSeek Harness）的插件包，用 TypeScript 实现，面向单个 GitHub 仓库，于 2026-10-31 以 MIT 许可发布。person-bot 没有复用它的代码，而是用 Python 按它的领域模型和规则重新实现了一遍，再按自用场景做了改动。
+
+沿用的部分：
+
+| 方面 | 内容 |
+| --- | --- |
+| 领域模型 | Trigger、Mandate、Ticket、Assignment、Report、Attention、Input、Decision，以及话题、研判批次、订阅、处置记录，命名与 superagent 一致 |
+| 准入 | 先过确定性的 gate（白名单、@、群设置），再由模型研判 |
+| 研判 | 每个话题一批、串行研判、超时与规则版本作废 |
+| 可靠性 | 消息按 ID 幂等，副作用先存后做，出站保序 |
+| 分工 | 主会话只路由，技术判断归 worker |
+| 说话规矩 | 接单说一句，只在出结果、要人拍板、卡住时开口；提示词由 superagent 的提示词改写成中文 |
+| 团队提示词 | 沟通、范围、交付三段，可在后台编辑并带版本 |
+
+改动的部分：
+
+| 方面 | superagent | person-bot |
 | --- | --- | --- |
-| 语言与运行时 | Python 3.12+ | 单进程、多线程，线程之间只通过数据库通信 |
-| 第三方依赖 | `lark-oapi` | 飞书长连接与 REST；这是唯一的运行时依赖 |
-| 存储 | SQLite（WAL 模式） | 标准库 `sqlite3`，每行存一份 JSON，一个文件 `state/person-bot.db` |
-| HTTP 服务 | 标准库 `http.server`（`ThreadingHTTPServer`） | 只监听 127.0.0.1，承载后台页面、后台接口和 `pb` 回调 |
-| 前端 | Vue 3.5.13 + Element Plus 2.9.1 | 文件已放在 `person_bot/web/vendor/`，浏览器直接加载，没有构建步骤 |
-| 会话托管 | tmux | router 一个常驻会话，每张工单一个 worker 会话 |
-| AI 编程 CLI | Claude Code、Codex、dsh-TUI | 通过 `person_bot/agents/` 的适配层接入，按工单类型在后台配置 |
-| 消息卡片 | 飞书 CardKit 流式卡片 | 进度和答案边生成边更新 |
-| 代码托管 | Gitee（经 `gcode` 命令行） | 查仓库、克隆、开 PR、PR 评论回流 |
-| 进程托管 | bash + nohup 守护循环 | `bin/person-bot`，异常退出 10 秒后重启 |
-| 测试 | pytest | 页面相关的少数用例需要 Node.js，没有时自动跳过 |
+| 宿主 | DSH 插件包 | 独立 Python 服务，自带本机后台 |
+| 执行器 | 每张工单一个 DSH Session | 每张工单一个 tmux 会话，跑 Claude Code、Codex 或 dsh-TUI |
+| 模型调用服务的方式 | 会话内注册的工具 | `pb` 命令，经本机 HTTP，按角色和令牌鉴权 |
+| 工单种类 | 编码 | 编码、问答、群总结 |
+| 代码托管 | 单个 GitHub 仓库 | 多个本地目录，各自对应 Gitee 仓库；worker 判断在哪个仓库干 |
+| 目录准备 | 接单时按配置的命令准备 | 两阶段启动：worker 先定位，再在选定的仓库里重新拉起 |
+| 主动接单 | 有推断候选、接单模式和规则集 | 只接明确请求，外加同群同发起人的接续候选 |
+| 干活时是否出声 | 不出声 | 卡片上显示步骤和逐段生成的答案 |
+| 数据保留 | 不清理 | 消息正文 7 天后抹掉，结束 30 天的工单清理会话 |
 
-## 技术组件
+## 快速开始
 
-运行时由下面这些部件组成。代码目录与职责的对应关系见后面的「模块」表。
+### 前置条件
 
-| 组件 | 形态 | 作用 |
+- macOS（Linux 没有测过）
+- Python 3.12 及以上
+- `tmux`
+- 至少一种 AI 编程 CLI，并已登录：`claude`、`codex` 或 `dst`
+- 一个开通了机器人能力和长连接事件订阅的飞书应用
+- 可选：`lark-cli`（问答 worker 查飞书文档）、`gcode`（Gitee）、`larkbot`（群总结读群消息），见[外部命令](#外部命令)
+
+### 安装
+
+```bash
+git clone https://github.com/ching7/person-bot.git
+cd person-bot
+python3 -m venv .venv
+.venv/bin/pip install lark-oapi
+```
+
+### 配置
+
+1. 按[接入自己的环境](#接入自己的环境)替换代码里的占位值。
+2. 提供机器人凭证：
+
+   ```bash
+   export LARK_TWIN_APP_ID=cli_xxx
+   export LARK_TWIN_APP_SECRET=xxx
+   ```
+
+   变量缺失时服务会从 `~/.zshrc` 的 `export` 行里读。
+
+### 启动
+
+```bash
+bin/person-bot start     # 后台启动
+bin/person-bot status    # 进程、长连接、待发消息
+```
+
+浏览器打开 <http://127.0.0.1:8787/>，在「配置」里加白名单、工作目录和各类工单用的 CLI，然后在飞书里 @ 机器人或私聊它。
+
+## 接入自己的环境
+
+| 位置 | 占位值 | 换成什么 |
 | --- | --- | --- |
-| 收件与准入 | 服务内线程 | 飞书长连接收消息、历史补收，去重后按白名单和群设置决定进不进研判 |
-| 研判队列与 Relay | 服务内线程 | 把待研判的消息拼成候选卡片，保序粘贴进 router 会话并确认送达 |
-| router | tmux 常驻 CLI 会话 | 只做路由：接不接、哪类工单、标题和确认语 |
-| 工单 | 数据库里的状态机 | 一件事一张工单，记录输入、派工、报告和结束原因 |
-| 执行器 | 服务内线程 | 管槽位、准备工作目录、拼提示词、拉起和巡检 worker |
-| worker | 每张工单一个 tmux CLI 会话 | 查代码、答问题、改代码开 PR、总结群聊 |
-| `pb` | 零依赖命令行客户端 | router 和 worker 用它经本机 HTTP 回调服务（接单、进度、汇报） |
-| 副作用队列 | 数据库表 + 服务内线程 | 启动、投递、取消、克隆先落库再执行，重启后可续 |
-| 出站队列与卡片同步 | 数据库表 + 服务内线程 | 把确认语、结果和卡片更新发到飞书或 PR，失败重试，按幂等键去重 |
-| PR 轮询 | 服务内线程 | 把绑定 PR 上的新评论当作消息送回同一张工单 |
-| 后台 | 本机网页 | 待处理、工单、对话摘要、统计、配置、演练场 |
-| 配置版本 | 数据库表 | 每次保存生成一个版本，可回滚 |
+| `person_bot/config.py` 的 `OWNER_OPEN_ID` | `ou_0000…0001` | 你本人在这个飞书应用下的 open_id |
+| `person_bot/config.py` 的 `bot_open_id`、`bot_app_id` | `ou_0000…0002`、`cli_0000…` | 机器人的 open_id 和应用 ID |
+| `person_bot/feishu/api.py` 的 `DOMAIN` | `https://open.feishu.cn` | 私有化部署的飞书改成自己的开放平台域名 |
+| `person_bot/gitee/api.py`、`person_bot/executor/launch.py`、`person_bot/probe.py` | `gitee.example.com` | 你的 Gitee 域名 |
+| `person_bot/agents/codex.py` | `*.example.com` | Codex 沙箱里允许访问的内网域名 |
+| `prompts/` 下的提示词，以及 `person_bot/` 里的提示文案和界面文字 | 林晓 | 你的名字（全局替换即可） |
+
+### 外部命令
+
+有两个命令不在本仓库里，需要自己准备：
+
+- `gcode`：私有化 Gitee 的命令行客户端，用来查仓库、开 PR、发 PR 评论。封装在 `person_bot/gitee/api.py`，换成别的代码托管要改这一层。
+- `larkbot`：以机器人身份调用 `lark-cli` 的一层薄封装，群总结的 worker 用它读群消息。
+
+问答 worker 以本人身份查飞书文档，用的是 `lark-cli` 和 `LARKSUITE_CLI_*` 环境变量。
 
 ## 架构
 
@@ -105,7 +199,7 @@ flowchart TB
     OUT -.- DB
 ```
 
-服务里的各个线程不直接互相调用，都读写同一个 SQLite；router 和 worker 是独立的 CLI 进程，只通过 `pb` 回调服务。
+服务里的各个线程不直接互相调用，都读写同一个 SQLite。router 和 worker 是独立的 CLI 进程，只通过 `pb` 回调服务。
 
 ### 处理流程
 
@@ -148,7 +242,7 @@ flowchart TB
 
 ### router 与 worker 的分工
 
-与 superagent 一致：**router 只路由，技术判断全部归 worker**。
+与 superagent 一致：router 只路由，技术判断全部归 worker。
 
 | 事情 | 谁定 |
 | --- | --- |
@@ -158,7 +252,7 @@ flowchart TB
 | 给人看的最终结果 | worker 写，卡片原样展示；router 只在没有卡片时（PR、纯文本）补一句 |
 | 改配置 | 只有林晓在后台改，router 不能改；例外：林晓本人在飞书里让 bot 给人开通权限，worker 用 `pb grant` 只追加白名单（必须引用她本人那条消息） |
 
-**两阶段启动**：编码工单先在空目录里「定位」，worker 判断好仓库后执行 `pb workspace`，程序在那个仓库里重新拉起 CLI，仓库的 `AGENTS.md` / `CLAUDE.md` 由 CLI 自动加载，交接说明附在任务后面。
+两阶段启动：编码工单先在空目录里「定位」，worker 判断好仓库后执行 `pb workspace`，程序在那个仓库里重新拉起 CLI，仓库的 `AGENTS.md` / `CLAUDE.md` 由 CLI 自动加载，交接说明附在任务后面。
 
 ### 一条群消息怎么走
 
@@ -171,7 +265,40 @@ flowchart TB
 7. worker 在卡片上实时显示思路与进展（`pb step`、`pb answer`），完成后 `pb report ready`。群里超过 800 字（群总结 1500）、私聊超过 1500 字会被退回重写。
 8. 卡片收尾显示最终结果；编码工单绑定 PR 后，PR 上的新评论会回流给同一个 worker。
 
-### 模块
+## 技术栈
+
+| 层 | 选型 | 说明 |
+| --- | --- | --- |
+| 语言与运行时 | Python 3.12+ | 单进程、多线程，线程之间只通过数据库通信 |
+| 第三方依赖 | `lark-oapi` | 飞书长连接与 REST；这是唯一的运行时依赖 |
+| 存储 | SQLite（WAL 模式） | 标准库 `sqlite3`，每行存一份 JSON，一个文件 `state/person-bot.db` |
+| HTTP 服务 | 标准库 `http.server`（`ThreadingHTTPServer`） | 只监听 127.0.0.1，承载后台页面、后台接口和 `pb` 回调 |
+| 前端 | Vue 3.5.13 + Element Plus 2.9.1 | 文件已放在 `person_bot/web/vendor/`，浏览器直接加载，没有构建步骤 |
+| 会话托管 | tmux | router 一个常驻会话，每张工单一个 worker 会话 |
+| AI 编程 CLI | Claude Code、Codex、dsh-TUI | 通过 `person_bot/agents/` 的适配层接入，按工单类型在后台配置 |
+| 消息卡片 | 飞书 CardKit 流式卡片 | 进度和答案边生成边更新 |
+| 代码托管 | Gitee（经 `gcode` 命令行） | 查仓库、克隆、开 PR、PR 评论回流 |
+| 进程托管 | bash + nohup 守护循环 | `bin/person-bot`，异常退出 10 秒后重启 |
+| 测试 | pytest | 页面相关的少数用例需要 Node.js，没有时自动跳过 |
+
+## 技术组件
+
+| 组件 | 形态 | 作用 |
+| --- | --- | --- |
+| 收件与准入 | 服务内线程 | 飞书长连接收消息、历史补收，去重后按白名单和群设置决定进不进研判 |
+| 研判队列与 Relay | 服务内线程 | 把待研判的消息拼成候选卡片，保序粘贴进 router 会话并确认送达 |
+| router | tmux 常驻 CLI 会话 | 只做路由：接不接、哪类工单、标题和确认语 |
+| 工单 | 数据库里的状态机 | 一件事一张工单，记录输入、派工、报告和结束原因 |
+| 执行器 | 服务内线程 | 管槽位、准备工作目录、拼提示词、拉起和巡检 worker |
+| worker | 每张工单一个 tmux CLI 会话 | 查代码、答问题、改代码开 PR、总结群聊 |
+| `pb` | 零依赖命令行客户端 | router 和 worker 用它经本机 HTTP 回调服务（接单、进度、汇报） |
+| 副作用队列 | 数据库表 + 服务内线程 | 启动、投递、取消、克隆先落库再执行，重启后可续 |
+| 出站队列与卡片同步 | 数据库表 + 服务内线程 | 把确认语、结果和卡片更新发到飞书或 PR，失败重试，按幂等键去重 |
+| PR 轮询 | 服务内线程 | 把绑定 PR 上的新评论当作消息送回同一张工单 |
+| 后台 | 本机网页 | 待处理、工单、对话摘要、统计、配置、演练场 |
+| 配置版本 | 数据库表 | 每次保存生成一个版本，可回滚 |
+
+代码目录与职责的对应关系：
 
 | 目录 / 文件 | 职责 |
 | --- | --- |
@@ -188,13 +315,11 @@ flowchart TB
 | `config.py` | 配置即规则版本：每次保存生成新版本，可回滚 |
 | `prompts/` | router、worker 及三类工单的内置提示词；`team/` 是后台可改的团队段默认值 |
 
-## 演练场
+## 后台
 
-后台侧栏的「演练场」用来在网页上模拟群聊。先选一个群，对话会使用该群的设置和近期群聊上下文，由真实的 router 和 worker 处理，支持多轮。演练消息不会混入真实群聊上下文。每条已完成的回答可以手动选一个机器人所在的群发出去，页面显示排队、失败重试或已发送。需要选代码仓库时，到后台「待处理」操作。
+浏览器打开 <http://127.0.0.1:8787/>。页面包括待处理、工单、对话摘要、统计、配置和演练场。
 
-## 后台配置
-
-浏览器打开 <http://127.0.0.1:8787/#config>，左侧分四类：
+### 配置
 
 | 分类 | 子页 | 管什么 |
 | --- | --- | --- |
@@ -203,45 +328,25 @@ flowchart TB
 | 资源 | 工作目录、Gitee 仓库、环境 | worker 可读的目录；仓库根目录与 PR 轮询；可登录的服务器（只存私钥路径，页面不收密码，可测连通、生成专用密钥） |
 | 记录 | 版本历史 | 每次保存一个版本，可回滚 |
 
-## 接入自己的环境
+### 演练场
 
-代码里有几处占位值，换成自己的才能跑起来：
+演练场用来在网页上模拟群聊。先选一个群，对话会使用该群的设置和近期群聊上下文，由真实的 router 和 worker 处理，支持多轮。演练消息不会混入真实群聊上下文。每条已完成的回答可以手动选一个机器人所在的群发出去，页面显示排队、失败重试或已发送。需要选代码仓库时，到「待处理」操作。
 
-| 位置 | 占位值 | 换成什么 |
-| --- | --- | --- |
-| `person_bot/config.py` 的 `OWNER_OPEN_ID` | `ou_0000…0001` | 你本人在这个飞书应用下的 open_id |
-| `person_bot/config.py` 的 `bot_open_id`、`bot_app_id` | `ou_0000…0002`、`cli_0000…` | 机器人的 open_id 和应用 ID |
-| `person_bot/feishu/api.py` 的 `DOMAIN` | `https://open.feishu.cn` | 私有化部署的飞书改成自己的开放平台域名 |
-| `person_bot/gitee/api.py`、`person_bot/executor/launch.py`、`person_bot/probe.py` | `gitee.example.com` | 你的 Gitee 域名 |
-| `person_bot/agents/codex.py` | `*.example.com` | Codex 沙箱里允许访问的内网域名 |
-| `prompts/` 下的提示词，以及 `person_bot/` 里的提示文案和界面文字 | 林晓 | 你的名字（全局替换即可） |
-
-另外有两个外部命令不在本仓库里，需要自己准备：
-
-- `gcode`：私有化 Gitee 的命令行客户端，用来查仓库、开 PR、发 PR 评论。封装在 `person_bot/gitee/api.py`，换成别的代码托管要改这一层。
-- `larkbot`：以机器人身份调用 `lark-cli` 的一层薄封装，群总结的 worker 用它读群消息。
-
-飞书应用需要开通机器人能力和长连接事件订阅，凭证通过环境变量 `LARK_TWIN_APP_ID`、`LARK_TWIN_APP_SECRET` 提供，缺失时服务会从 `~/.zshrc` 的 `export` 行里读。问答 worker 以本人身份查飞书文档，用的是 `lark-cli` 和 `LARKSUITE_CLI_*` 变量。
-
-## 运行
-
-需要 Python 3.12 及以上，以及 `tmux`。
+## 运维
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install lark-oapi pytest
-
 bin/person-bot start                 # 后台启动；守护循环在异常退出 10 秒后自动重启
 bin/person-bot status                # 进程、长连接、待发消息
-bin/person-bot restart --when-idle   # 改了代码或提示词后用它重启：等没有执行中的回合、router 空闲再重启
+bin/person-bot restart --when-idle   # 等没有执行中的回合、router 空闲再重启
 bin/person-bot logs                  # 看日志
 bin/person-bot router                # attach 进 router 会话（Ctrl-b d 退出）
 bin/person-bot stop
+bin/person-bot help                  # 全部命令和选项
 ```
 
-- 重启一律用 `--when-idle`。直接 stop 或 kill router 会话，可能丢掉 router 正在写的回复。
-- macOS 上项目放在 `~/Desktop`、`~/Documents`、`~/Downloads` 下时不要用 launchd 托管：launchd 拉起的进程没有这些目录的访问权限，会以退出码 78 结束。`bin/person-bot start` 用的是 nohup 守护循环。
-- 本机还需要按配置用到的 CLI：`claude`、`codex`、`dst`，以及 `gcode`、`lark-cli`。服务启动时及每 30 分钟自动探测一次版本和身份，worker 用的 CLI 还会在临时目录里真跑一个回合。后台「CLI 与模型」页也可以手动探测。
+- 改了代码或提示词后，重启一律用 `--when-idle`。直接 stop 或 kill router 会话，可能丢掉 router 正在写的回复。
+- 项目放在 `~/Desktop`、`~/Documents`、`~/Downloads` 下时不要用 launchd 托管：launchd 拉起的进程没有这些目录的访问权限，会以退出码 78 结束。`bin/person-bot start` 用的是 nohup 守护循环。
+- 服务启动时及每 30 分钟自动探测一次本机 CLI 的版本和身份，worker 用的 CLI 还会在临时目录里真跑一个回合。后台「CLI 与模型」页也可以手动探测。
 - 接管工单：首页或工单页复制 `tmux attach -t pb-worker-<cli>-T-xxxx`，进去直接和 worker 对话。
 
 ### `state/` 目录
@@ -260,14 +365,45 @@ bin/person-bot stop
 ## 开发
 
 ```bash
+.venv/bin/pip install pytest
 .venv/bin/python -m pytest -q        # 全部测试，约 30 秒
 ```
 
-改提示词、配置项或分工口径时，同步更新本 README。
+- 测试不联网，飞书、Gitee 和 CLI 都用假实现。少数页面用例需要 Node.js，没有时自动跳过；tmux 相关用例在没有 tmux 时跳过。
+- 改提示词、配置项或分工口径时，同步更新本 README。
+
+## 时间线
+
+| 日期 | 事件 |
+| --- | --- |
+| 2026-10-31 | 上游 dsh-superagent-prototype 发布 |
+| 2026-11-06 | 项目启动。写完设计文档后，当天完成存储与领域模型、准入、收件、研判、工单状态机、副作用队列和出站队列；接上飞书收发、tmux 执行器（Claude Code、Codex、dsh-TUI）、router 常驻会话、Gitee PR 绑定与评论回流、本机后台；随后做了一轮后端重构（CLI 适配器、出站 Channel），加上 Gitee 仓库定位、克隆和选仓库 |
+| 2026-11-07 | 飞书流式卡片：问答和群总结改走卡片，worker 用 `pb step` 报步骤；飞书与 Gitee 出站分线程 |
+| 2026-11-10 | 对照 superagent 做架构评审，把分工收敛为「router 只路由，技术判断归 worker」，引入两阶段启动；加入群聊接续、群设置、团队段提示词、可访问的环境、worker 巡检和等空闲重启；清理后定为 1.0.0 |
+| 2026-11 至 2026-12 | 自用期间加入演练场、在飞书里给人开通权限（`pb grant`）、无权限提示 |
+| 2026-12-14 | 修复「引用结果卡片对同事说话会重开工单」；导出脱敏版并开源 |
 
 ## 已知边界
 
+- Gitee 和飞书的接入按作者自己的环境写成，域名和 ID 是代码里的常量，还没有做成配置项。
+- 只在 macOS 上用过。
 - 群聊接续（接收方式「全部」）是 superagent 里的 inferred 灰区：同一人 30 分钟内不 @ 的新话题也可能被 router 开成新工单，尚未实现 superagent 的 observe（只记录不接）。
 - worker 运行在本人账号下、权限最高。可写范围靠提示词、工作目录和巡检约束，不是系统级隔离。
 - 后台只监听 127.0.0.1，写操作带本机令牌。
-- Gitee 和飞书的接入按作者自己的环境写成，域名和 ID 是代码里的常量，还没有做成配置项。
+
+## 参与贡献
+
+欢迎提 Issue 和 Pull Request。
+
+- 提交前跑一遍 `.venv/bin/python -m pytest -q`，修 bug 时先补一条会失败的用例。
+- 不要提交 `state/` 目录，也不要把真实的人名、域名、open_id、内网地址写进代码、测试和文档。
+- 新增依赖、配置项或抽象层之前，先在 Issue 里说明为什么非加不可。
+
+## 许可
+
+[MIT](LICENSE)
+
+## 致谢
+
+- [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)：领域模型、准入与研判规则、分工和说话规矩的来源，MIT 许可。
+- [lark-oapi](https://github.com/larksuite/oapi-sdk-python)、[Vue](https://vuejs.org/)、[Element Plus](https://element-plus.org/)。
