@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""pb：worker 在 tmux 会话里和 person-bot 通信的命令（只用标准库）。
+
+用法：
+  pb ack --trigger <trigger_id> --text "<一句确认>"
+  pb report <progress|ready|blocked|failed|dropped> --summary "…" [--question "…"] [--reply-to <id>] [--pr <链接>]
+  pb handback --trigger <trigger_id> --reason "…"
+  pb answer [--trigger <trigger_id>] --text "<已生成的完整正文前缀>"  （边生成边推送，重试不会重复）
+  pb step [--trigger <trigger_id>] --text "<一句话，≤120 字>"         （飞书工单：在回复卡片上显示一个步骤）
+  pb unrelated --thread <话题> --reason "…"
+  pb read <trigger_id | 话题 | 工单号>
+  pb repos <关键词…>                                          （查 Gitee 仓库目录，关键词用空格分隔；判断在哪个仓库干时用）
+  pb workspace <已配置目录> [--note "交接说明"]                （申请可写工作目录；程序在该目录重新拉起你）
+  pb workspace --gitee <namespace/path> [--note "…"]          （Gitee 仓库，本地没有就先克隆）
+  pb workspace --ask "<一句话问题>" [--candidates a,b]         （拿不准仓库：问林晓）
+  pb grant --trigger <林晓那条消息的 trigger_id> [姓名或open_id …]  （她要求给人开通 bot 权限时用；不带人名只列出本群刚被拦下的人）
+  router 专用：
+  pb route --json '{"eval_id":"…","items":[{…}]}'
+  pb reply --purpose ack|result|attention|answer [--ticket <工单号>] [--trigger <id>] [--text "…"] [--human-action "…"]
+  pb tickets | pb ticket --action status|retry|note --ticket <工单号> [--text "…"]
+  pb requeue --trigger <id> | pb unsubscribe --thread <话题>
+  pb stop --ticket <工单号> --trigger <后续消息 trigger_id> --reason "…"   （对方在工单话题里要求停止）
+  pb hook <claude-stop|claude-prompt|claude-tool|codex-session|codex-prompt|codex-stop|codex-interrupt|codex-tool|codex-notify|dst-bell> [JSON]
+  pb guard [--only <pb 路径>]                               （PreToolUse：拦截阻塞命令；--only 是可选严格白名单模式，仅供单独审计）   （CLI 回调用；任何错误都静默退出 0）
+环境变量：PB_PORT、PB_TOKEN（由 person-bot 启动会话时注入）。
+"""
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+BLOCKING = [(r"(^|[;&|\s])sleep\s", "sleep 等待"), (r"while\s+(true|:)", "死循环轮询"),
+            (r"tail\s+-[a-zA-Z]*f", "tail -f 跟踪"), (r"(^|\s)watch\s", "watch 轮询"),
+            (r"timeout\s+([3-9]\d|\d{3,})", "超过 30 秒的命令")]
+KEYS = {"--purpose": "purpose", "--ticket": "ticket_id", "--human-action": "human_action", "--action": "action",
+        "--trigger": "trigger_id", "--text": "text", "--summary": "summary", "--question": "question",
+        "--reply-to": "reply_to", "--pr": "pr", "--reason": "reason", "--thread": "thread",
+        "--note": "note", "--gitee": "gitee", "--ask": "ask"}
+
+
+def post(path: str, body: dict, timeout: float = 10) -> tuple[int, dict]:
+    req = urllib.request.Request(f"http://127.0.0.1:{os.environ.get('PB_PORT', '8787')}{path}",
+                                 data=json.dumps(body, ensure_ascii=False).encode(),
+                                 headers={"Content-Type": "application/json", "User-Agent": "pb",
+                                          "X-PB-Token": os.environ.get("PB_TOKEN", "")})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        e.close()
+        return e.code, (json.loads(raw) if raw else {})
+
+
+def plain_call(command: str, pb: str) -> bool:
+    """命令是否只是「<pb> 参数…」：引号外没有任何 shell 语法（串联、管道、重定向、替换、转义、换行），
+    双引号里没有 $ 和反引号；单引号里什么都不展开。"""
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", pb) or not (command == pb or command.startswith(pb + " ")):
+        return False
+    quote, i = None, 0
+    while i < len(command):
+        c = command[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif quote == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quote = None
+            elif c in "$`":
+                return False
+        elif c in "'\"":
+            quote = c
+        elif c in ";&|<>()$`\\{}\n\r":
+            return False
+        i += 1
+    return quote is None
+
+
+def guard_only(pb: str) -> int:
+    """可选的严格 PreToolUse 白名单（不作为当前 router 的准入要求）：只放行 shell 里的「<pb> 参数」，其余一律拦；自身出错也拦（退出码 2）。"""
+    try:
+        d = json.loads(sys.stdin.read())
+        command = (d.get("tool_input") or {}).get("command")
+        if d.get("tool_name") == "Bash" and isinstance(command, str) and plain_call(command.strip(), pb):
+            return 0
+    except Exception:
+        pass
+    print(f"person-bot router 只能运行 {pb}，其他工具和命令一律禁止。", file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "guard" and rest[:1] == ["--only"]:
+        return guard_only(rest[1] if len(rest) > 1 else "")
+    if cmd == "guard":  # claude PreToolUse：拦下会让 router 卡住的命令（退出码 2，stderr 回给模型）
+        try:
+            tool_input = json.loads(sys.stdin.read() or "{}").get("tool_input") or {}
+            command = tool_input.get("command") or tool_input.get("cmd") or ""
+        except ValueError:
+            return 0
+        for pattern, why in BLOCKING:
+            if re.search(pattern, command):
+                print(f"person-bot router 不允许{why}：新消息会自动送来，手上没事就结束这一轮。", file=sys.stderr)
+                return 2
+        return 0
+    if cmd == "hook":
+        try:
+            source = rest[0]
+            raw = rest[-1] if source == "codex-notify" and len(rest) > 1 else sys.stdin.read()
+            post(f"/hook/{source}", {"token": os.environ.get("PB_TOKEN", ""), "payload": json.loads(raw or "{}")},
+                 timeout=5)
+        except Exception:  # 回调失败不能影响 CLI
+            pass
+        if rest and rest[0] == "codex-stop":
+            print("{}")  # Stop 原生回调接受 JSON；不向模型追加任何指令。
+        return 0
+    body: dict = {}
+    if cmd == "route":  # pb route --json '{"eval_id": …, "items": […]}'
+        if len(rest) != 2 or rest[0] != "--json":
+            print("用法：pb route --json '<JSON>'", file=sys.stderr)
+            return 2
+        body, rest = json.loads(rest[1]), []
+    elif cmd == "report":
+        body["state"], rest = rest[0], rest[1:]
+    elif cmd == "read":
+        body["id"], rest = rest[0], rest[1:]
+    elif cmd == "workspace":  # pb workspace <目录> | --gitee <仓库> | --ask "…" [--candidates a,b] [--note "…"]
+        if rest and not rest[0].startswith("--"):
+            body["directory"], rest = rest[0], rest[1:]
+        if "--candidates" in rest:
+            i = rest.index("--candidates")
+            body["candidates"] = [c.strip() for c in (rest[i + 1] if i + 1 < len(rest) else "").split(",") if c.strip()]
+            rest = rest[:i] + rest[i + 2:]
+        if not body and not any(k in rest for k in ("--gitee", "--ask")):
+            print("用法：pb workspace <目录> | --gitee <namespace/path> | --ask \"<问题>\" [--note \"…\"]", file=sys.stderr)
+            return 2
+    elif cmd == "grant":  # pb grant --trigger <id> [姓名或open_id …]
+        if "--trigger" in rest:
+            i = rest.index("--trigger")
+            body["trigger_id"] = rest[i + 1] if i + 1 < len(rest) else ""
+            rest = rest[:i] + rest[i + 2:]
+        body["who"], rest = rest, []
+    elif cmd == "repos":
+        if not rest:
+            print("用法：pb repos <关键词…>", file=sys.stderr)
+            return 2
+        body["keyword"], rest = " ".join(rest), []
+    i = 0
+    while i < len(rest):
+        if rest[i] not in KEYS or i + 1 >= len(rest):
+            print(f"未知参数：{rest[i]}", file=sys.stderr)
+            return 2
+        body[KEYS[rest[i]]] = rest[i + 1]
+        i += 2
+    try:
+        # repos 在冷缓存时服务端要翻约 8 页 gcode 再扫本地克隆，给足 120 秒
+        code, data = post(f"/pb/{cmd}", body, timeout=120 if cmd == "repos" else 10)
+    except OSError as e:
+        print(f"连不上 person-bot：{e}", file=sys.stderr)
+        return 1
+    print(json.dumps(data, ensure_ascii=False))
+    return 0 if 200 <= code < 300 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

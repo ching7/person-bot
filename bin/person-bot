@@ -1,0 +1,175 @@
+#!/bin/bash
+# person-bot 启动脚本
+#
+# 用法：bin/person-bot <命令> [--port 端口] [--state 目录]
+#
+# 命令：
+#   start     后台启动（已在运行则不重复启动）；由守护循环托管，服务非零退出 10 秒后自动重启
+#   stop      停止后台进程（先 SIGINT 让它正常收尾，10 秒后 SIGTERM，再 5 秒后 SIGKILL）
+#   restart   stop + start；加 --when-idle 时先等空闲（没有执行中的回合、送 router 的队列为空、没有研判中的批次、
+#             router 不在处理中），最多等 30 分钟，超时不重启
+#   status    看进程是否在、长连接是否正常（读 http://127.0.0.1:<端口>/healthz）
+#   logs      持续查看服务日志（Ctrl-C 退出）
+#   run       前台运行（调试用，Ctrl-C 停止）
+#   router    attach 进 router 会话（Ctrl-b d 退出）
+#   accept    调试接单（服务需在运行）：bin/person-bot accept --thread <话题键> --worker coding [--directory <目录>] [--title 标题]
+#             CLI 按后台「CLI 与模型」里该 worker 类型的配置
+#   help      显示本说明
+#
+# 后台页面：服务运行时浏览器打开 http://127.0.0.1:<端口>/ （只监听本机）
+#
+# 选项（也可用环境变量）：
+#   --port 端口    本机 HTTP 端口，默认 8787；环境变量 PERSON_BOT_PORT
+#   --state 目录   状态目录（数据库、日志、pid），默认 <项目>/state；环境变量 PERSON_BOT_STATE
+#
+# 文件：
+#   <state>/person-bot.log   服务日志（运行状态与错误，不含消息正文，连接凭证已抹掉）
+#   <state>/person-bot.out   进程标准输出/错误（启动失败时看这里）
+#   <state>/person-bot.pid   后台进程号
+#
+# 凭证：环境变量 LARK_TWIN_APP_ID / LARK_TWIN_APP_SECRET，缺失时服务自己从 ~/.zshrc 读取。
+# 退出码：0 正常；1 未运行或不健康；2 缺凭证；3 端口被占用。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PY="${ROOT}/.venv/bin/python"
+PORT="${PERSON_BOT_PORT:-8787}"
+STATE="${PERSON_BOT_STATE:-${ROOT}/state}"
+
+WHEN_IDLE=0
+usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
+
+CMD="${1:-help}"
+shift || true
+if [[ "${CMD}" == accept ]]; then
+  cd "${ROOT}" && exec "${PY}" -m person_bot accept --port "${PORT}" "$@"
+fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port) PORT="$2"; shift 2 ;;
+    --state) STATE="$2"; shift 2 ;;
+    --when-idle) WHEN_IDLE=1; shift ;;
+    -h|-help|--help) usage; exit 0 ;;
+    *) echo "未知参数：$1" >&2; usage; exit 64 ;;
+  esac
+done
+[[ "${STATE}" = /* ]] || STATE="${ROOT}/${STATE}"
+PIDFILE="${STATE}/person-bot.pid"
+LOG="${STATE}/person-bot.log"
+OUT="${STATE}/person-bot.out"
+
+pid() { [[ -f "${PIDFILE}" ]] && cat "${PIDFILE}" || true; }
+alive() { local p; p="$(pid)"; [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null; }
+health() {
+  env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+    curl -sS -m 3 --noproxy '*' -A person-bot "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true
+}
+need_venv() {
+  [[ -x "${PY}" ]] || { echo "找不到 ${PY}，先在 ${ROOT} 下建 venv 并安装依赖" >&2; exit 1; }
+}
+
+start() {
+  need_venv
+  if alive; then echo "已在运行（pid $(pid)，端口 ${PORT}）"; return 0; fi
+  mkdir -p "${STATE}"
+  cd "${ROOT}"
+  # 守护循环：服务非零退出（如长连接看门狗主动退出）10 秒后重启。launchd 进不了 ~/Desktop（系统隐私保护），所以不靠它。
+  set -m  # 开作业控制：非交互 shell 的后台进程默认忽略 SIGINT，stop 就没法让它正常收尾
+  nohup "${ROOT}/bin/person-bot" supervise --state "${STATE}" --port "${PORT}" </dev/null >>"${OUT}" 2>&1 &
+  echo $! >"${PIDFILE}"
+  for _ in $(seq 1 20); do
+    sleep 0.5
+    if ! alive; then
+      echo "启动失败，最后几行输出：" >&2; tail -5 "${OUT}" >&2; rm -f "${PIDFILE}"; exit 1
+    fi
+    if [[ -n "$(health)" ]]; then echo "已启动（pid $(pid)，端口 ${PORT}，状态目录 ${STATE}）"; echo "后台页面：http://127.0.0.1:${PORT}/"; return 0; fi
+  done
+  echo "进程已起（pid $(pid)），但 10 秒内健康检查没响应，用 '$0 logs' 查看" >&2
+}
+
+supervise() {
+  need_venv
+  mkdir -p "${STATE}"
+  cd "${ROOT}"
+  local child="" stopping=0 code
+  set -m  # 同上：让服务进程收到 SIGINT 时走正常收尾
+  trap 'stopping=1; [[ -n "${child}" ]] && kill -INT "${child}" 2>/dev/null || true' INT
+  trap 'stopping=1; [[ -n "${child}" ]] && kill -TERM "${child}" 2>/dev/null || true' TERM
+  while :; do
+    "${PY}" -m person_bot serve --state "${STATE}" --port "${PORT}" &
+    child=$!
+    code=0
+    while kill -0 "${child}" 2>/dev/null; do wait "${child}" && code=0 || code=$?; done
+    child=""
+    if [[ "${stopping}" == 1 || "${code}" == 0 ]]; then exit 0; fi
+    if [[ "${code}" == 2 ]]; then echo "[supervise] $(date '+%F %T') 缺凭证（退出码 2），不重启" >&2; exit 2; fi
+    echo "[supervise] $(date '+%F %T') 服务退出码 ${code}，10 秒后重启" >&2
+    sleep 10 &
+    wait $! || true
+    [[ "${stopping}" == 1 ]] && exit 0
+  done
+}
+
+# 空闲才返回 0，否则把还在忙的事打印出来。健康检查读不到时当作空闲（服务没在跑）。
+busy_reason() {
+  local h; h="$(health)"
+  [[ -z "${h}" ]] && return 1
+  echo "${h}" | "${PY}" -c '
+import json, sys
+d = json.load(sys.stdin)
+busy = [n for n, on in (("执行中的回合", sum((d.get("running_turns") or {}).values())), ("待送 router 的消息", d.get("relay_pending")),
+                        ("研判中的批次", d.get("evaluating")), ("router 正在处理", d.get("router_busy"))) if on]
+print("、".join(busy)); sys.exit(0 if busy else 1)'
+}
+wait_idle() {
+  local reason
+  for _ in $(seq 1 360); do
+    reason="$(busy_reason)" || return 0
+    sleep 5
+  done
+  echo "等了 30 分钟仍不空闲（${reason}），没有重启" >&2; exit 1
+}
+
+stop() {
+  if ! alive; then echo "未在运行"; rm -f "${PIDFILE}"; return 0; fi
+  local p; p="$(pid)"
+  kill -INT "${p}" 2>/dev/null || true
+  for _ in $(seq 1 20); do sleep 0.5; kill -0 "${p}" 2>/dev/null || break; done
+  if kill -0 "${p}" 2>/dev/null; then kill -TERM "${p}" 2>/dev/null || true; sleep 5; fi
+  if kill -0 "${p}" 2>/dev/null; then pkill -KILL -P "${p}" 2>/dev/null || true; kill -KILL "${p}" 2>/dev/null || true; fi
+  rm -f "${PIDFILE}"
+  echo "已停止（pid ${p}）"
+}
+
+status() {
+  if ! alive; then echo "未在运行"; exit 1; fi
+  local h; h="$(health)"
+  if [[ -z "${h}" ]]; then echo "进程在（pid $(pid)），但端口 ${PORT} 的健康检查无响应"; exit 1; fi
+  echo "运行中（pid $(pid)，端口 ${PORT}）  后台页面：http://127.0.0.1:${PORT}/"
+  echo "${h}" | "${PY}" -c '
+import json, sys
+d = json.load(sys.stdin)
+live = "正常" if d.get("live") else "断开"
+print("  长连接：%s" % live)
+print("  已运行：%s 秒；已知会话：%s" % (d.get("uptime_s", 0), d.get("chats")))
+print("  待发消息：%s；发送失败待处理：%s" % (d.get("outbox_sendable"), d.get("outbox_problems")))
+sys.exit(0 if d.get("live") else 1)
+'
+}
+
+case "${CMD}" in
+  supervise) supervise ;;
+  router)
+    router_session=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | awk '/^pb-router(-[a-z]+)?$/ {print}')
+    if [[ -z "$router_session" ]]; then echo "router 会话尚未启动" >&2; exit 1; fi
+    if [[ "$router_session" == *$'\n'* ]]; then echo "发现多个 router 会话，请从后台复制当前会话的连接命令" >&2; exit 1; fi
+    exec tmux attach -t "=$router_session" ;;
+  start) start ;;
+  stop) stop ;;
+  restart) [[ "${WHEN_IDLE}" == 1 ]] && wait_idle; stop; start ;;
+  status) status ;;
+  logs) mkdir -p "${STATE}"; touch "${LOG}"; exec tail -n 50 -f "${LOG}" ;;
+  run) need_venv; mkdir -p "${STATE}"; cd "${ROOT}"; exec "${PY}" -m person_bot serve --state "${STATE}" --port "${PORT}" ;;
+  help|-h|-help|--help) usage ;;
+  *) echo "未知命令：${CMD}" >&2; usage; exit 64 ;;
+esac

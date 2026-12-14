@@ -1,0 +1,7 @@
+.venv/
+state/
+__pycache__/
+.superpowers/
+*.pyc
+state.smoke/
+.DS_Store
