@@ -122,6 +122,31 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   };
 
   // ---- 时长输入：数字 + 单位，存的仍是秒。回显挑能整除的最大单位；换单位时数字不变、按新单位解释 ----
+  // 「等你回答」卡片：在后台直接回答，答案送给 worker；飞书话题里先有人回复时这张卡片会在下次刷新消失
+  const AnswerBox = {
+    props: ["p"],
+    emits: ["done"],
+    setup(props, { emit }) {
+      const text = ref(""), sending = ref(false);
+      async function send() {
+        if (!text.value.trim() || sending.value) return;
+        sending.value = true;
+        try { await act("answer", { ticket_id: props.p.ticket.id, text: text.value }, "已把回答交给 worker"); text.value = ""; }
+        catch (e) { /* act 已提示；409 表示别处已回答，刷新后卡片消失 */ }
+        finally { sending.value = false; emit("done"); }
+      }
+      return { text, sending, send };
+    },
+    template: `
+<div class="answer-box">
+  <el-input v-model="text" type="textarea" :autosize="{minRows: 2, maxRows: 8}" maxlength="2000" show-word-limit :disabled="sending"
+    placeholder="在这里回答，按 Ctrl / ⌘ + Enter 发送；在飞书话题里回复也可以" aria-label="回答这张工单的问题"
+    @keydown.ctrl.enter.prevent="send" @keydown.meta.enter.prevent="send"/>
+  <div class="row"><el-button type="primary" size="small" :loading="sending" :disabled="!text.trim()" @click="send">回答</el-button>
+    <span class="muted fs12">答案直接交给 worker 继续处理<template v-if="p.where">；问题发在 {{ p.where }}</template></span></div>
+</div>`,
+  };
+
   const DurInput = {
     inheritAttrs: false,
     props: { modelValue: Number, min: { type: Number, default: 0 }, max: Number, unit: { type: Number, default: 60 } },
@@ -251,7 +276,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 
   // ---- 待处理（首页） ----
   const Home = {
-    components: { Cmd, ChooseRepo, QueueStatus },
+    components: { Cmd, ChooseRepo, AnswerBox, QueueStatus },
     props: ["data", "loading", "updatedAt"],
     emits: ["refresh", "go"],
     setup(props, { emit }) {
@@ -318,6 +343,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         <div class="q mono" v-else-if="p.kind === 'outbox'">{{ p.error }}</div>
         <div class="q" v-else-if="p.kind === 'unavailable'">原因：{{ unavailableReason(p.reason) }}</div>
         <ChooseRepo v-if="p.kind === 'choose_repo'" :p="p" @done="$emit('refresh')" class="stack"/>
+        <AnswerBox v-if="p.kind === 'answer'" :p="p" @done="$emit('refresh')" class="stack"/>
         <div class="row">
           <template v-if="p.kind === 'review'">
             <el-button type="primary" size="small" tag="a" :href="p.ticket.prs[0]" target="_blank">↗ 打开 PR</el-button>
@@ -763,7 +789,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
           + (c.nested_git_repos ? " · 里面有 " + c.nested_git_repos + " 个 git 仓库" : "")
         : "✗ " + c.error;
       // ---- 群：接收方式、默认目录行内一点即保存；群说明在抽屉里改 ----
-      const RECEIVE = [["all", "全部"], ["mention", "仅 @"], ["off", "关闭"]], RECEIVE_LABEL = Object.fromEntries(RECEIVE);
+      const RECEIVE = [["all", "全部"], ["mention", "仅 @bot"], ["off", "关闭"]], RECEIVE_LABEL = Object.fromEntries(RECEIVE);
       const LEFT_REASON = { removed: "被移出", disbanded: "群已解散", reconcile: "对账发现已不在群", gone: "群不可达" };
       const groupQuery = ref(""), savingGroup = ref(""), reconciling = ref(false), noteDrawer = ref(null);
       const groupSetting = (chat) => (data.value.config.groups || []).find((g) => g.chat_id === chat)
@@ -1039,7 +1065,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 </template>
 
 <template v-else-if="tabName === 'groups'">
-  <p class="desc">机器人所在的群由飞书自动同步（进群、被移出、群解散、每小时对账）。接收方式和默认目录点一下即保存；没设置的群按「仅 @」处理。群说明给 router 判断要不要接，默认目录和近期群聊只给 worker。</p>
+  <p class="desc">机器人所在的群由飞书自动同步（进群、被移出、群解散、每小时对账）。接收方式和默认目录点一下即保存；没设置的群按「仅 @bot」处理：@ 你本人不会触发，只有「全部」的群才把 @本人 和不 @ 的同群接续也交给 router。群说明给 router 判断要不要接，默认目录和近期群聊只给 worker。</p>
   <div class="tbl" ref="box"><el-table :data="groupRows" :max-height="height" :row-class-name="groupRowClass" empty-text="还没有记录到群，点「立即对账」">
     <el-table-column label="群" min-width="200"><template #default="{row}">
       <b>{{ row.name || row.chat_id }}</b> <el-tag v-if="!isDefault(row.setting)" size="small" disable-transitions>已调整</el-tag>
@@ -1047,7 +1073,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         : (row.joined_at ? fmtTime(row.joined_at) + ' 进群' + (row.added_by ? ' · ' + row.added_by + ' 拉入' : '') : '早于记录') }}
         <template v-if="row.seen_at"> · 最近消息 {{ fmtTime(row.seen_at) }}</template><template v-if="row.open_tickets"> · {{ row.open_tickets }} 张进行中</template></div>
     </template></el-table-column>
-    <el-table-column label="接收方式" width="210"><template #default="{row}">
+    <el-table-column label="接收方式" width="230"><template #default="{row}">
       <el-radio-group :model-value="row.setting.receive" size="small" :disabled="!!row.left_at || savingGroup === row.chat_id" @change="(v) => setGroup(row.chat_id, {receive: v})" :aria-label="(row.name || row.chat_id) + ' 接收方式'">
         <el-radio-button v-for="[k, label] in RECEIVE" :key="k" :value="k">{{ label }}</el-radio-button>
       </el-radio-group>

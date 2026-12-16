@@ -55,11 +55,11 @@ RECEIVE_MODES = ("all", "mention", "off")
 
 @dataclasses.dataclass(frozen=True)
 class GroupSetting(Json):
-    """一个群的人工设置（规则层）。没有设置的群默认仅 @。"""
+    """一个群的人工设置（规则层）。没有设置的群默认仅 @bot。"""
     chat_id: str
     note: str = ""                    # 群说明：给 router 判断要不要接、给 worker 了解背景
     directory: str | None = None      # 默认工作目录：只给 worker 参考
-    receive: str = "mention"          # all：@ 与同群接续都接；mention：只接 @；off：不接新请求（已有工单话题照常送达）
+    receive: str = "mention"          # all：@bot、@本人、同群接续都接；mention：只接 @bot；off：不接新请求（已有工单话题照常送达）
 
 
 @dataclasses.dataclass(frozen=True)

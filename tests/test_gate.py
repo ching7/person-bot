@@ -33,8 +33,12 @@ def test_outsider_is_filtered():
     assert admit(t(actor="ou_x"), CFG) == (Strength.filtered, "不在白名单")
 
 
-def test_owner_mention_counts_as_addressed():
-    assert admit(t(addressed=Addressed.mention_owner), CFG)[0] == Strength.explicit
+def test_owner_mention_follows_group_receive():
+    from person_bot.config import GroupSetting
+    assert admit(t(addressed=Addressed.mention_owner), CFG)[0] == Strength.context   # 默认仅 @bot：@本人 不触发
+    cfg = Config(whitelist=CFG.whitelist, groups=(GroupSetting("c", receive="all"),))
+    assert admit(t(addressed=Addressed.mention_owner), cfg)[0] == Strength.explicit
+    assert admit(t(), CFG)[0] == Strength.explicit
 
 
 def test_group_receive_off_filters_new_requests():

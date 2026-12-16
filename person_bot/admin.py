@@ -27,6 +27,7 @@ from .tickets import AlreadyResolved
 
 log = logging.getLogger(__name__)
 PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
+ANSWER_LIMIT = 2000  # 后台回答工单问题的字数上限
 
 # 后台可改的配置项（目录走 directories，带检测；版本走 rollback）
 EDITABLE = {"whitelist", "router_cli", "router_model", "router_effort", "worker_model", "worker_effort", "worker_cli", "probe_model", "router_rules", "idle_keep_s", "dm_window_s", "session_keep_s",
@@ -390,6 +391,8 @@ class Admin:
                 return self._retry(body["ticket_id"], now)
             if name == "choose-repo":
                 return self._choose_repo(body, now)
+            if name == "answer":
+                return self._answer(body, now)
             if name == "requeue":
                 results = [self.router_commands.cmd_requeue({"trigger_id": t}, now) for t in body["trigger_ids"]]
                 errors = [r[1]["error"] for r in results if r[0] != 200]
@@ -463,6 +466,18 @@ class Admin:
             return 409, {"error": "已处理"}
         except ValueError as e:
             return 400, {"error": str(e)}
+        return 200, {"ok": True}
+
+    def _answer(self, body: dict, now: float) -> tuple[int, dict]:
+        """后台「等你回答」卡片：答案送给 worker。飞书话题里已有人回复、或工单已结束时 409。"""
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > ANSWER_LIMIT:
+            return 400, {"error": f"请输入不超过 {ANSWER_LIMIT} 字的回答"}
+        try:
+            with self.store.tx() as tx:
+                self.tickets.answer(tx, body["ticket_id"], text.strip(), now)
+        except AlreadyResolved:
+            return 409, {"error": "这个问题已经有人回答，或工单已结束"}
         return 200, {"ok": True}
 
     def _retry(self, ticket_id: str, now: float) -> tuple[int, dict]:

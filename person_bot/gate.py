@@ -14,6 +14,8 @@ def admit(trigger: Trigger, config: Config) -> tuple[Strength, str]:
         return Strength.filtered, "不在白名单"
     if trigger.chat_type == "group" and config.group(trigger.chat_id).receive == "off":
         return Strength.filtered, "该群已关闭接收"
+    if trigger.addressed == Addressed.mention_owner and config.group(trigger.chat_id).receive != "all":
+        return Strength.context, "@ 本人没 @ bot，该群仅 @bot 才接"
     if trigger.addressed is not None:
         return Strength.explicit, "白名单里的人找 bot（@ 或私聊）"
     return Strength.context, "白名单里的人，但没找 bot"

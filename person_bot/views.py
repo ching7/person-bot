@@ -144,6 +144,8 @@ class Views:
                 row = self._ticket_row(t, effects, rs)
                 last = t.reports[-1].at if t.reports else t.created_at
                 item = {"kind": stage, "ticket": row, "since": last}
+                if stage == "answer" and t.channels:
+                    item["where"] = self._where_thread(t.channels[0], data)
                 if stage == "choose_repo":  # 卡片：候选仓库按钮 + 允许目录下拉（编码工单只能选代码目录）
                     item["candidates"] = list(t.attention.candidates) if t.attention else []
                     item["directories"] = [{"path": d.path, "description": d.description}

@@ -303,12 +303,36 @@ class Tickets:
         iid = key("input", ticket_id, "trigger", trigger.id)
         if any(i.id == iid for i in t.inputs):
             return
-        self.save(tx, replace(t, inputs=t.inputs + (Input(iid, "trigger", trigger.id, None, now, owned=owned),)))
+        t = replace(t, inputs=t.inputs + (Input(iid, "trigger", trigger.id, None, now, owned=owned),))
+        self.save(tx, t)
+        if owned:  # 白名单的人在工单话题里回了话：不再等回答（worker 觉得没答到会再问）
+            self._answered(tx, t, "已收到回复，继续处理", now)
         if owned and notify and self.relay is not None:  # 告诉 router：这条后续消息已直接交给 worker
             from .router.cards import follow_up_card
             self.relay.enqueue(tx, f"fu-{trigger.id}", follow_up_card(t, trigger), "follow_up", {"ticket_id": t.id}, now)
         if owned or not self._waits_for_person(t):
             self.effects.enqueue(tx, "delivery", iid, {"ticket_id": ticket_id, "input_id": iid}, now)
+
+    def _answered(self, tx: Tx, t: Ticket, step: str, now: float) -> Ticket:
+        """待问的问题有人答了（飞书话题里回复，或后台填写）：清掉等待，卡片回到处理中。等选仓库另有入口，不走这里。"""
+        if t.attention is None or t.waiting:
+            return t
+        self.outbox.withdraw(key("attention", t.attention.id), now)
+        t = replace(t, attention=None)
+        self.save(tx, t)
+        if self.cards is not None:
+            self.cards.step(tx, t.id, step, now)
+        return t
+
+    def answer(self, tx: Tx, ticket_id: str, text: str, now: float) -> None:
+        """林晓在后台回答工单待问的问题：答案作为她本人的输入送给 worker。与飞书里的回复先到者生效。"""
+        t = self.load(tx, ticket_id)
+        if t.state != TicketState.open or t.attention is None or t.waiting:
+            raise AlreadyResolved(ticket_id)
+        question = t.attention.question
+        t = self._answered(tx, t, "林晓已在后台回答，继续处理", now)
+        self._add_input(tx, t, Input(key("input", t.id, "answer", repr(now)), "note", None,
+                                     f"林晓在后台回答了你的问题「{question}」：{text}", now, owned=True), now)
 
     def _add_input(self, tx: Tx, t: Ticket, inp: Input, now: float) -> Ticket:
         t = replace(t, inputs=t.inputs + (inp,))

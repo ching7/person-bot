@@ -368,3 +368,36 @@ def test_environment_test_and_keygen_endpoints(env, tmp_path, monkeypatch):
     monkeypatch.setattr("person_bot.admin.check", lambda e: calls.append(e) or {"ok": True, "detail": "登录成功"})
     code, res = env.admin.post("env-test", {"environment": _env_row(key=res and "", port="2200")})
     assert res["ok"] and calls[0].port == 2200
+
+
+# ---- 后台回答工单的问题；飞书话题里有人回复时同步清掉「等你回答」 ----
+def _asking(env):
+    from person_bot.model import Report, ReportState
+    tid = accept(env)
+    env.tickets.report(tid, Report(ReportState.progress, "", NOW - 50, question="是哪个环境？"), NOW - 50)
+    assert [p["kind"] for p in env.views.home(NOW)["pending"]] == ["answer"]
+    return tid
+
+
+def test_answer_from_admin_goes_to_worker_once(env):
+    tid = _asking(env)
+    assert env.admin.post("answer", {"ticket_id": tid, "text": "  "})[0] == 400
+    assert env.admin.post("answer", {"ticket_id": tid, "text": " 生产环境 "}) == (200, {"ok": True})
+    with env.store.tx() as tx:
+        t = env.tickets.load(tx, tid)
+        effects = [e["key"] for e in tx.select("effect", "kind='delivery'")]
+    last = t.inputs[-1]
+    assert t.attention is None and last.owned and "是哪个环境？" in last.text and last.text.endswith("：生产环境")
+    assert last.id in effects
+    assert env.views.home(NOW)["pending"] == []
+    assert env.admin.post("answer", {"ticket_id": tid, "text": "再答一次"})[0] == 409
+
+
+def test_reply_in_feishu_thread_clears_waiting_answer(env):
+    tid = _asking(env)
+    reply = trig("om_reply", actor=ME, chat="oc_g", thread="oc_g:om_1", at=NOW - 10, text="生产环境")
+    assert env.intake.receive(reply, now=NOW - 10) == "delivered"
+    with env.store.tx() as tx:
+        assert env.tickets.load(tx, tid).attention is None
+    assert env.views.home(NOW)["pending"] == []
+    assert env.admin.post("answer", {"ticket_id": tid, "text": "晚了"})[0] == 409
