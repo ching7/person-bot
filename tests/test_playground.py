@@ -133,3 +133,92 @@ def test_simulated_context_does_not_include_other_playground_sessions(env):
     with env.store.tx() as tx:
         trigger = Trigger.from_json(tx.get('trigger', second['trigger_id']))
         assert '另一个演练的问题' not in [r['message'] for r in env.tickets.group_rounds(tx, trigger, env.configs.current())]
+
+
+# ---- 重构后：附件、会话列表、幕后信息 ----
+import base64
+
+
+def _pg(env, tmp_path):
+    p = Playground(env.store, env.configs, env.intake, env.outbox, files_root=tmp_path / 'attachments')
+    p.views = env.views
+    return p
+
+
+def test_send_image_saves_file_and_worker_sees_local_path(env, tmp_path):
+    from person_bot.feishu.attachments import Attachments
+    p = _pg(env, tmp_path)
+    png = b'\x89PNG\r\n\x1a\n' + b'0' * 20
+    files = [{'name': '../截 图.png', 'data': base64.b64encode(png).decode()},
+             {'name': '../截 图.png', 'data': base64.b64encode(png).decode()},
+             {'name': 'log.txt', 'data': base64.b64encode(b'boom').decode()}]
+    code, d = p.send({'text': '', 'files': files}, NOW)          # 只发图不写字也可以
+    assert code == 200
+    folder = tmp_path / 'attachments' / d['trigger_id']
+    assert sorted(f.name for f in folder.iterdir()) == ['log.txt', '截_图-2.png', '截_图.png']   # 去掉路径，重名加序号
+    [m] = p.read(d['session'])[1]['messages']
+    assert m['text'] == '（见附件）' and m['files'] == [{'name': '截_图.png', 'image': True}, {'name': '截_图-2.png', 'image': True},
+                                                    {'name': 'log.txt', 'image': False}]
+    assert m['route'] == {'state': 'queued', 'label': '等待研判'}
+    # worker 拿到的是本地路径：和飞书附件同一个入口
+    lines = Attachments(env.store, None, tmp_path / 'attachments').describe(d['trigger_id']).splitlines()
+    assert lines == [f'- 文件：{folder / "log.txt"}', f'- 图片：{folder / "截_图-2.png"}', f'- 图片：{folder / "截_图.png"}']
+    code, (data, ctype) = p.file(d['session'], d['trigger_id'], '截_图.png')
+    assert code == 200 and data == png and ctype == 'image/png'
+    other = p.send({'text': '另一段'}, NOW)[1]['session']
+    assert p.file(other, d['trigger_id'], '截_图.png')[0] == 404          # 别的会话读不到
+    assert p.file(d['session'], d['trigger_id'], '../../person-bot.db')[0] == 404
+
+
+def test_send_rejects_bad_attachments(env, tmp_path):
+    p = _pg(env, tmp_path)
+    b64 = lambda n: base64.b64encode(b'x' * n).decode()
+    assert p.send({'text': '', 'files': []}, NOW)[0] == 400                                   # 既没字也没附件
+    assert p.send({'text': 'a', 'files': [{'name': 'a', 'data': '不是 base64'}]}, NOW)[0] == 400
+    assert p.send({'text': 'a', 'files': [{'name': 'a', 'data': b64(1)}] * 7}, NOW)[0] == 400
+    assert '10 MB' in p.send({'text': 'a', 'files': [{'name': 'a', 'data': b64(10 * 1024 * 1024 + 1)}]}, NOW)[1]['error']
+    assert Playground(env.store, env.configs, env.intake, env.outbox).send(
+        {'text': 'a', 'files': [{'name': 'a', 'data': b64(1)}]}, NOW)[0] == 400              # 没接附件目录
+
+
+def test_sessions_list_rename_delete(env, tmp_path):
+    p = _pg(env, tmp_path)
+    a = p.send({'text': '第一段对话，问一个比较长的问题看看标题会不会被截断处理'}, NOW)[1]['session']
+    b = p.send({'text': '第二段', 'chat_id': 'oc_g'}, NOW + 10)[1]['session']
+    p.send({'text': '追问', 'session': a}, NOW + 20)
+    rows = p.sessions()[1]['sessions']
+    assert [r['id'] for r in rows] == [a, b]                                                  # 最近说过话的在前
+    assert rows[0]['title'].endswith('…') and len(rows[0]['title']) == 25 and rows[0]['count'] == 2
+    assert rows[1]['title'] == '第二段' and rows[1]['chat_name'] == '研发群'
+    assert p.rename({'session': b, 'title': '  登录  报错  '})[0] == 200
+    assert p.read(b)[1]['title'] == '登录 报错' and p.sessions()[1]['sessions'][1]['title'] == '登录 报错'
+    assert p.rename({'session': b, 'title': ''})[0] == 400
+    assert p.delete({'session': a})[0] == 200 and p.read(a)[0] == 404
+    assert [r['id'] for r in p.sessions()[1]['sessions']] == [b]
+    assert p.delete({'session': a})[0] == 404
+
+
+def test_read_shows_router_decision_ticket_and_pending(env, tmp_path):
+    from person_bot.cards import Cards
+    cards = Cards(env.store, env.effects, env.outbox)
+    env.tickets.cards = env.evals.cards = cards
+    p = _pg(env, tmp_path)
+    _, d = p.send({'text': '请查一下'}, NOW)
+    batch = env.evals.start_thread('web:' + d['session'], NOW + 1)
+    assert p.read(d['session'])[1]['messages'][0]['route']['state'] == 'evaluating'
+    env.evals.mark_delivered(batch.eval_id, NOW + 2)
+    [result] = env.evals.decide(batch.eval_id, [{'trigger_id': d['trigger_id'], 'kind': 'accept', 'worker': 'qa',
+        'cli': 'claude', 'directory': env.dir, 'title': '查询', 'ack': '正在查', 'category': '咨询', 'reason': '明确的请求'}], NOW + 9)
+    tid = result['ticket_id']
+    with env.store.tx() as tx:
+        cards.step(tx, tid, '搜代码', NOW + 10)
+    data = p.read(d['session'])[1]
+    user, card = data['messages']
+    assert user['route']['label'] == '接单' and user['route']['reason'] == '明确的请求' and user['ticket_id'] == tid
+    assert card['steps'] == ['搜代码'] and card['phase'] == 'running' and card['ticket_id'] == tid
+    brief = data['tickets'][tid]
+    assert brief['short'] == 'T-0001' and brief['title'] == '查询' and brief['cli'] == 'claude' and brief['worker'] == 'qa'
+    assert data['pending'] == []
+    env.tickets.report(tid, Report(ReportState.progress, '要确认一下', NOW + 20, question='是测试环境吗？'), NOW + 20)
+    data = p.read(d['session'])[1]
+    assert [(x['kind'], x['ticket']['id']) for x in data['pending']] == [('answer', tid)]

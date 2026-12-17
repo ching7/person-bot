@@ -136,6 +136,18 @@ class Views:
         return {d.ticket_id: d.router_seconds for d in decisions if d.ticket_id and d.router_seconds is not None
                 and d.kind == DecisionKind.accept}
 
+    def for_tickets(self, ids: set[str]) -> dict:
+        """演练场的「幕后」：这几张工单的概况，以及其中等本人处理的事（与首页「待处理」同一份）。"""
+        with self.store.tx() as tx:
+            self._people = self._names(tx.kv_get("feishu-user-names"))
+            rows = [r for r in (tx.get("ticket", i) for i in ids) if r]
+            effects = tx.select("effect")
+        tickets = {r["id"]: self._ticket_row(Ticket.from_json(r), effects, {}) for r in rows}
+        pending = [p for p in self.home()["pending"]
+                   if ((p.get("ticket") or {}).get("id") or p.get("ticket_id")) in ids] if any(
+                       t["stage"] != "ended" for t in tickets.values()) else []
+        return {"tickets": tickets, "pending": pending}
+
     # ---- 首页 ----
     def home(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -206,8 +218,12 @@ class Views:
                 counts[s] = counts.get(s, 0) + 1
                 if s != "idle":   # idle = 这一轮已经交差，只是话题还没过期
                     active.append({"id": t.id, "short": short(t.id, t.seq), "title": t.title, "cli": t.cli,
-                                   "worker": t.worker.value, "stage": s})
+                                   "worker": t.worker.value, "stage": s, "step": None})
         with self.store.tx() as tx:
+            for a in active:   # worker 最近报的一步（pb step），立绘头顶显示；编码工单不报步骤，为 None
+                cards = sorted(tx.select("card", "ticket=?", (a["id"],)), key=lambda r: r["started_at"])
+                steps = [r["steps"][-1] for r in cards if r["phase"] in ("running", "waiting") and r.get("steps")]
+                a["step"] = steps[-1] if steps else None
             evaluating = sum(1 for (v,) in tx.db.execute("SELECT value FROM thread WHERE active=1").fetchall()
                              if json.loads(v).get("evaluating"))
         return {"pending": pending, "today": self._kpis(tickets, data["decisions"], day_start(now), now),

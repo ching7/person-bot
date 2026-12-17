@@ -290,3 +290,82 @@ def test_dsh_probe_reuses_one_workspace_and_sweeps_its_cache(tmp_path, monkeypat
     broken.write_text("{")
     assert _sweep_dsh_cache(wd, home=tmp_path / "home") == 1
     assert not mine.exists() and other.exists() and broken.exists()
+
+
+def test_codex_goes_through_wrapper_for_both_worker_and_probe(tmp_path, monkeypatch):
+    """本机有专线包装脚本时，worker 的启动命令和探测都经它走（同一条线路），模型等参数仍插在 codex 参数的最前面。"""
+    from person_bot.agents import adapter_for
+    wrapper = tmp_path / "cxline"
+    wrapper.write_text("")
+    monkeypatch.setattr("person_bot.agents.codex.WRAPPER", wrapper)
+    argv = adapter_for("codex", codex_sessions=tmp_path / "sessions").argv(
+        session_id=None, prompt_file=tmp_path / "p.md", settings_file=tmp_path / "s.json", add_dirs=[], first_message="hi",
+        pb=tmp_path / "pb", resume=False, model="m", effort="low")
+    assert argv[:4] == [str(wrapper), "run", "-m", "m"] and argv[-1] == "hi"
+    seen = []
+
+    def run(argv, **kw):
+        seen.append(argv)
+        prompt = next((a for a in argv if "连通性探测" in a), None)
+        return SimpleNamespace(returncode=0, stdout=f"{answer(prompt)}\n" if prompt else "codex-cli 1.0", stderr="")
+    r = probe("codex", run=run)
+    assert r["status"] == "ok" and r["path"] == str(wrapper) and "经专线" in r["use"]
+    assert all(a[:2] == [str(wrapper), "run"] for a in seen) and seen[0][2:] == ["--version"] and seen[-1][2] == "exec"
+
+
+def test_codex_without_wrapper_is_broken_and_never_runs_direct(tmp_path, monkeypatch):
+    """规定外网只走本机代理：专线脚本不在时探测直接判跑不通、不真跑回合；worker 的启动命令也不是直接调 codex。"""
+    from person_bot.agents import adapter_for
+    monkeypatch.setattr("person_bot.config.LOCAL_PROXY_ONLY", True)
+    b = tmp_path / "codex"
+    b.write_text("")
+    monkeypatch.setitem(PROBES, "codex", {**PROBES["codex"], "bin": str(b)})
+    seen = []
+
+    def run(argv, **kw):
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout="codex-cli 1.0", stderr="")
+    r = probe("codex", run=run)
+    assert r["status"] == "broken" and "专线脚本不在" in r["detail"] and r["version"] == "codex-cli 1.0"
+    assert not any("exec" in a for a in seen)
+    argv = adapter_for("codex", codex_sessions=tmp_path / "sessions").argv(
+        session_id=None, prompt_file=tmp_path / "p.md", settings_file=tmp_path / "s.json", add_dirs=[], first_message="hi",
+        pb=tmp_path / "pb", resume=False)
+    assert argv[0] == "/bin/sh" and "codex" not in argv[:1] and "专线脚本不在" in argv[3]
+    assert subprocess.run(argv[:4], capture_output=True, text=True).returncode == 1
+
+
+def test_claude_must_use_a_reachable_local_proxy(tmp_path):
+    import socket
+    from person_bot.probe import claude_line
+    f = tmp_path / "settings.json"
+    assert "读不到" in claude_line(f)
+    f.write_text(json.dumps({"env": {}}))
+    assert "没有配置代理" in claude_line(f)
+    f.write_text(json.dumps({"env": {"HTTPS_PROXY": "http://10.1.2.3:8080"}}))
+    assert "不是本机地址" in claude_line(f)
+    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+    port = srv.getsockname()[1]
+    f.write_text(json.dumps({"env": {"HTTPS_PROXY": f"http://127.0.0.1:{port}"}}))
+    assert claude_line(f) is None
+    srv.close()
+    assert f"端口 {port} 不通" in claude_line(f)
+
+
+def test_line_problem_marks_broken_without_running_a_turn(tmp_path):
+    b = tmp_path / "claude"
+    b.write_text("")
+    seen = []
+
+    def run(argv, **kw):
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"loggedIn": True, "authMethod": "x"}) if "auth" in argv else "2.0", stderr="")
+    r = probe("claude", run=run, spec={**PROBES["claude"], "bin": str(b), "line": lambda: "本机代理端口 1 不通"})
+    assert r["status"] == "broken" and r["detail"] == "本机代理端口 1 不通" and not any("-p" in a for a in seen)
+
+
+def test_claude_line_check_only_when_local_proxy_required(monkeypatch):
+    from person_bot.probe import _spec, claude_line
+    assert "line" not in _spec("claude")
+    monkeypatch.setattr("person_bot.config.LOCAL_PROXY_ONLY", True)
+    assert _spec("claude")["line"] is claude_line

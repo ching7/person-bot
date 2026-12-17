@@ -10,7 +10,9 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
+import urllib.parse
 import tempfile
 import threading
 import time
@@ -70,7 +72,7 @@ def _work_prompt() -> tuple[str, str]:
 
 
 # 用途 · 可执行文件 · 版本参数 · 身份检查参数与解析（解析返回 (通过, 说明)；退出码非 0 也算不通过）
-# pre：固定排在最前面的参数（由解释器执行的脚本），脚本不存在算未安装
+# pre：固定排在最前面的参数（由解释器执行的脚本，或包装脚本的子命令）；其中的文件路径不存在算未安装
 # work：真跑一个回合。列表 = 非交互命令（{prompt} 处换成提示词）；"tmux" = 按 worker 的真实路径在 tmux 里起 TUI
 PROBES: dict[str, dict] = {
     "claude": {"use": "router 与 worker", "bin": "~/.local/bin/claude", "version": ["--version"],
@@ -97,6 +99,43 @@ PROBES: dict[str, dict] = {
     "python3": {"use": "worker 跑脚本", "bin": "/opt/homebrew/bin/python3", "version": ["--version"]},
     "node": {"use": "worker 跑脚本", "bin": "/opt/homebrew/bin/node", "version": ["--version"]},
 }
+
+
+def claude_line(settings: Path | None = None) -> str | None:
+    """claude 必须经本机代理出网：它自己从 settings.json 的 env 读代理（服务启动时已清掉继承来的代理变量）。
+    没配、配的不是本机地址、或端口不通，都算线路不合规，返回原因。"""
+    settings = settings or Path("~/.claude/settings.json").expanduser()
+    try:
+        env = json.loads(settings.read_text()).get("env") or {}
+    except (OSError, ValueError):
+        return f"读不到 {settings}，无法确认 claude 的代理"
+    proxy = next((env[k] for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy") if env.get(k)), None)
+    if not proxy:
+        return "claude 没有配置代理（settings.json 的 env.HTTPS_PROXY），按规定不直连"
+    u = urllib.parse.urlsplit(proxy if "//" in proxy else "//" + proxy)
+    if u.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return f"claude 的代理不是本机地址（{u.hostname}），按规定要走本机代理"
+    try:
+        socket.create_connection((u.hostname, u.port or 80), timeout=2).close()
+    except OSError:
+        return f"claude 的本机代理端口 {u.port} 不通"
+    return None
+
+
+def _spec(name: str) -> dict:
+    """探测要和 worker 走同一条启动路径：codex 经专线包装脚本启动，否则探测通过了 worker 也可能起不来。
+    line：对外的 CLI 必须走本机代理，返回不合规的原因时直接判跑不通，不真跑回合（不给它直连的机会）。"""
+    spec = PROBES[name]
+    from . import config
+    if name == "claude" and config.LOCAL_PROXY_ONLY:
+        spec = {**spec, "line": claude_line}
+    if name == "codex":
+        from .agents.codex import WRAPPER, launcher, line_problem
+        spec = {**spec, "line": line_problem}
+        if WRAPPER.is_file():
+            head = launcher()
+            spec = {**spec, "bin": head[0], "pre": head[1:], "use": spec["use"] + "（经专线）"}
+    return spec
 
 
 def _clean(text: str) -> str:
@@ -199,7 +238,7 @@ def work(spec: dict, path: str, env: dict, run: Callable = subprocess.run, tmux=
             if model and spec.get("model_flag"):
                 args = [*args[:-1], spec["model_flag"], model, args[-1]] if args[-1] == prompt else [*args, spec["model_flag"], model]
             try:
-                p = run([path, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                p = run([path, *(spec.get("pre") or ()), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                         timeout=WORK_TIMEOUT_S, cwd=cwd, env=env)
             except subprocess.TimeoutExpired:
                 return False, f"{WORK_TIMEOUT_S} 秒内没有回话", None
@@ -218,14 +257,15 @@ def work(spec: dict, path: str, env: dict, run: Callable = subprocess.run, tmux=
 
 
 def probe(name: str, run: Callable = subprocess.run, spec: dict | None = None, tmux=None, model: str = "") -> dict:
-    spec = spec or PROBES[name]
+    spec = spec or _spec(name)
     path = str(Path(spec["bin"]).expanduser())
     r = {"name": name, "use": spec["use"], "path": path, "version": None, "identity": None, "work": None,
          "latency_s": None, "probe_model": None, "status": "ok", "detail": None}
-    pre = [str(Path(a).expanduser()) for a in spec.get("pre") or ()]
-    if pre:
-        r["path"] = pre[0]
-    if not all(Path(f).exists() for f in (path, *pre)):
+    pre = [str(Path(a).expanduser()) if "/" in a else a for a in spec.get("pre") or ()]
+    files = [a for a in pre if "/" in a]
+    if files:
+        r["path"] = files[0]
+    if not all(Path(f).exists() for f in (path, *files)):
         return {**r, "status": "missing", "detail": "找不到可执行文件"}
     env = {k: v for k, v in os.environ.items() if k not in PROXY_VARS}
 
@@ -247,6 +287,9 @@ def probe(name: str, run: Callable = subprocess.run, spec: dict | None = None, t
             r["identity"] = text
             if not ok or (rc != 0 and not spec.get("identity_rc_ok")):
                 r["status"] = "warn"
+        why = spec["line"]() if spec.get("line") else None
+        if why:
+            return {**r, "status": "broken", "work": why, "detail": why}
         if spec.get("work"):
             # 能不能干活以真跑回合为准：身份检查会误报（codex 走自配模型通道时 login status 也说未登录）
             ok, text, took = work(spec, path, env, run=run, tmux=tmux, model=model)

@@ -26,7 +26,51 @@ function fmtTime(t) {
 }
 function ago(t, now) { return t ? fmtDur((now || Date.now() / 1000) - t) + "前" : ""; }
 
-if (typeof module !== "undefined") module.exports = { fmtDur, fmtPct, durUnit, durUnits };
+// 把 worker 回答里的 Markdown 转成 HTML（演练场用）。先整体转义再加标签，所以原文里的 HTML 不会被执行；链接只认 http(s)。
+function mdHtml(src) {
+  const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const inline = (t) => {
+    const codes = [];
+    t = t.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; });
+    t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+      .replace(/(^|[\s（(：:，,])(https?:\/\/[^\s<）)，。]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
+      .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*\s][^*\n]*)\*(?!\*)/g, "$1<i>$2</i>");
+    return t.replace(/\u0000(\d+)\u0000/g, (_, i) => "<code>" + codes[+i] + "</code>");
+  };
+  const lines = esc(String(src || "")).replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0, para = [];
+  const flush = () => { if (para.length) { out.push("<p>" + para.map(inline).join("<br>") + "</p>"); para = []; } };
+  const cells = (l) => l.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map(c => c.trim());
+  while (i < lines.length) {
+    const l = lines[i];
+    let m;
+    if (/^\s*```/.test(l)) {
+      flush(); const body = []; i++;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++]);
+      i++; out.push("<pre><code>" + body.join("\n") + "</code></pre>");
+    } else if ((m = /^(#{1,6})\s+(.*)$/.exec(l))) {
+      flush(); out.push("<h" + Math.min(6, m[1].length + 2) + ">" + inline(m[2]) + "</h" + Math.min(6, m[1].length + 2) + ">"); i++;
+    } else if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(lines[i + 1])) {
+      flush(); const head = cells(l); i += 2; const rows = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
+      out.push("<table><thead><tr>" + head.map(c => "<th>" + inline(c) + "</th>").join("") + "</tr></thead><tbody>" +
+        rows.map(r => "<tr>" + r.map(c => "<td>" + inline(c) + "</td>").join("") + "</tr>").join("") + "</tbody></table>");
+    } else if (/^\s*([-*]|\d+[.、)])\s+/.test(l)) {
+      flush(); const ordered = /^\s*\d/.test(l), items = [];
+      while (i < lines.length && /^\s*([-*]|\d+[.、)])\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+[.、)])\s+/, ""));
+      out.push((ordered ? "<ol>" : "<ul>") + items.map(t => "<li>" + inline(t) + "</li>").join("") + (ordered ? "</ol>" : "</ul>"));
+    } else if (/^\s*&gt;\s?/.test(l)) {
+      flush(); const q = [];
+      while (i < lines.length && /^\s*&gt;\s?/.test(lines[i])) q.push(lines[i++].replace(/^\s*&gt;\s?/, ""));
+      out.push("<blockquote>" + q.map(inline).join("<br>") + "</blockquote>");
+    } else if (!l.trim()) { flush(); i++; } else { para.push(l); i++; }
+  }
+  flush();
+  return out.join("");
+}
+
+if (typeof module !== "undefined") module.exports = { fmtDur, fmtPct, durUnit, durUnits, mdHtml };
 
 if (typeof window !== "undefined" && window.Vue) (function () {
   const { createApp, reactive, ref, computed, onMounted, onUnmounted, watch, nextTick } = Vue;
@@ -1214,92 +1258,249 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   // 演练场与真实工单共用 router / worker；只有手动分享才发往飞书。
   function loadPracticeSession() { try { return localStorage.getItem("pb-playground-session") || ""; } catch (e) { return ""; } }
   function savePracticeSession(s) { try { if (s) localStorage.setItem("pb-playground-session", s); else localStorage.removeItem("pb-playground-session"); } catch (e) {} }
+  // ---- 演练场：在网页上模拟某个群里的对话。左边会话列表，中间仿群聊消息流，右边是这条消息的幕后 ----
+  const PG_ROUTE_CLS = { accept: "ok", attach: "ok", ignore: "mute", stop: "mute", unavailable: "bad", evaluating: "run", queued: "run" };
+  const PG_PHASE = { running: "处理中", waiting: "等你回答", done: "完成", failed: "失败", stopped: "已停止" };
+  const PG_PENDING = { answer: "等你回答", choose_repo: "选仓库", owner_todo: "等你处理", review: "等你审阅", blocked: "受阻", failed: "失败",
+    delivery: "投递失败", stalled: "疑似卡住" };
+  const PG_MAX_FILES = 6, PG_MAX_BYTES = 10 * 1024 * 1024;
+  function loadPgPanel() { try { return localStorage.getItem("pb-playground-panel") !== "0"; } catch (e) { return true; } }
   const Playground = {
+    components: { ChooseRepo, AnswerBox, Cmd },
     setup() {
-      const session = ref(loadPracticeSession()), messages = ref([]);
-      const text = ref(""), sending = ref(false), loading = ref(false), groups = ref([]), group = ref(""), selected = ref(null), simulationGroup = ref("");
-      const box = ref(null), error = ref(""), shareKey = ref(""), shareStatus = ref("");
-      async function load() {
-        if (!session.value) return;
+      const session = ref(loadPracticeSession()), sessions = ref([]), data = ref(null);
+      const text = ref(""), files = ref([]), sending = ref(false), groups = ref([]), newGroup = ref(""), dragging = ref(false);
+      const picked = ref(""), panel = ref(loadPgPanel()), allSteps = reactive({}), error = ref("");
+      const share = reactive({ on: null, group: "", busy: false, key: "", status: "" });
+      const box = ref(null), picker = ref(null);
+      const messages = computed(() => (data.value && data.value.messages) || []);
+      const busy = computed(() => messages.value.some(m => (m.role === "assistant" && (m.phase === "running" || m.phase === "waiting"))
+        || (m.route && (m.route.state === "queued" || m.route.state === "evaluating"))));
+      const fileUrl = (m, f) => "/api/playground/file?" + new URLSearchParams({ session: session.value, trigger: m.id, name: f.name });
+      // 幕后面板看哪条：点过的那条；没点过就跟着最新一条有工单或研判结果的消息
+      const focus = computed(() => messages.value.find(m => m.id === picked.value)
+        || [...messages.value].reverse().find(m => m.ticket_id || m.route) || null);
+      const focusUser = computed(() => {
+        const f = focus.value; if (!f) return null;
+        return f.role === "user" ? f : messages.value.find(m => m.id === f.trigger_id) || [...messages.value].reverse().find(m => m.role === "user" && m.ticket_id === f.ticket_id) || null;
+      });
+      const focusTicket = computed(() => (focus.value && data.value.tickets && data.value.tickets[focus.value.ticket_id]) || null);
+      const focusSteps = computed(() => {
+        const f = focus.value; if (!f) return [];
+        const card = f.role === "assistant" ? f : messages.value.find(m => m.trigger_id === f.id);
+        return (card && card.steps) || [];
+      });
+
+      async function loadSessions() { try { sessions.value = (await api("playground/sessions")).sessions; } catch (e) { /* 列表读不到不挡对话 */ } }
+      async function load(scroll) {
+        if (!session.value) { data.value = null; return; }
+        const current = session.value, near = box.value && box.value.scrollHeight - box.value.scrollTop - box.value.clientHeight < 80;
         try {
-          const current = session.value;
           const d = await api("playground", { session: current });
           if (current !== session.value) return;
-          messages.value = d.messages; simulationGroup.value = d.chat_id || ""; error.value = "";
-        } catch (e) { error.value = "对话刷新失败：" + e.message; }
+          const grew = !data.value || d.messages.length !== messages.value.length
+            || JSON.stringify(d.messages[d.messages.length - 1]) !== JSON.stringify(messages.value[messages.value.length - 1]);
+          data.value = d; error.value = "";
+          if (scroll || (grew && near)) { await nextTick(); if (box.value) box.value.scrollTop = box.value.scrollHeight; }
+        } catch (e) {
+          if (current !== session.value) return;
+          if (/不存在/.test(e.message)) { open(""); loadSessions(); } else error.value = "对话刷新失败：" + e.message;
+        }
       }
+      function open(id) {
+        session.value = id; savePracticeSession(id); data.value = null; picked.value = ""; text.value = ""; files.value = []; error.value = "";
+        share.key = ""; share.status = "";
+        load(true);
+      }
+      function addFiles(list) {
+        for (const f of list) {
+          if (files.value.length >= PG_MAX_FILES) { ElMessage.warning("一次最多发 " + PG_MAX_FILES + " 个附件"); break; }
+          if (f.size > PG_MAX_BYTES) { ElMessage.warning(f.name + " 超过 10 MB，没有加上"); continue; }
+          const item = reactive({ name: f.name || "粘贴的图片.png", image: /^image\//.test(f.type), size: f.size, url: "", data: "" });
+          const reader = new FileReader();
+          reader.onload = () => { item.url = item.image ? reader.result : ""; item.data = String(reader.result).split(",")[1] || ""; };
+          reader.readAsDataURL(f);
+          files.value.push(item);
+        }
+      }
+      function paste(e) {
+        const list = [...((e.clipboardData && e.clipboardData.files) || [])];
+        if (list.length) { e.preventDefault(); addFiles(list); }
+      }
+      function drop(e) { dragging.value = false; addFiles([...((e.dataTransfer && e.dataTransfer.files) || [])]); }
+      function choose(e) { addFiles([...e.target.files]); e.target.value = ""; }
+      const canSend = computed(() => !sending.value && (text.value.trim() || files.value.length) && files.value.every(f => f.data)
+        && (session.value || newGroup.value));
       async function send() {
-        if (!text.value.trim() || !simulationGroup.value || sending.value) return;
+        if (!canSend.value) return;
         sending.value = true;
         try {
-          const d = await act("playground/send", { session: session.value || null, chat_id: simulationGroup.value, text: text.value });
-          session.value = d.session;
-          savePracticeSession(d.session);
-          text.value = ""; await load();
+          const d = await act("playground/send", { session: session.value || null, chat_id: session.value ? undefined : newGroup.value,
+            text: text.value, files: files.value.map(f => ({ name: f.name, data: f.data })) });
+          session.value = d.session; savePracticeSession(d.session);
+          text.value = ""; files.value = []; picked.value = "";
+          await load(true); loadSessions();
           if (d.status === "filtered") ElMessage.warning("该群当前关闭接收，消息不会进入处理队列；请在群设置中调整。");
-          await nextTick(); if (box.value) box.value.scrollTop = box.value.scrollHeight;
-        } catch (e) {} finally { sending.value = false; }
+        } catch (e) { /* act 已提示 */ } finally { sending.value = false; }
       }
-      function fresh() {
-        session.value = ""; messages.value = []; text.value = ""; error.value = ""; shareKey.value = ""; shareStatus.value = "";
-        savePracticeSession("");
+      async function rename(s) {
+        try {
+          const { value } = await ElMessageBox.prompt("给这段对话起个名字", "重命名", { inputValue: s.title, confirmButtonText: "保存", cancelButtonText: "取消",
+            inputValidator: v => !!(v && v.trim()) && v.trim().length <= 60 || "1 到 60 个字" });
+          await act("playground/rename", { session: s.id, title: value }); loadSessions(); if (s.id === session.value) load();
+        } catch (e) { /* 取消 */ }
       }
-      async function choose(m) {
-        try { groups.value = (await api("playground/groups")).groups; selected.value = m; group.value = simulationGroup.value || ""; }
+      async function remove(s) {
+        if (!(await confirm("从列表里删掉「" + s.title + "」？已经开出的工单不受影响。"))) return;
+        try { await act("playground/delete", { session: s.id }); } catch (e) { return; }
+        if (s.id === session.value) open("");
+        loadSessions();
+      }
+      async function run(name, body, okText) { try { await act(name, body, okText); } catch (e) { return; } load(); }
+      async function startShare(m) {
+        try { groups.value = (await api("playground/groups")).groups; share.on = m; share.group = (data.value && data.value.chat_id) || ""; }
         catch (e) { ElMessage.error("获取群列表失败：" + e.message); }
       }
-      async function share() {
-        if (!group.value || !selected.value || loading.value) return;
-        loading.value = true;
+      async function doShare() {
+        if (!share.group || !share.on || share.busy) return;
+        share.busy = true;
         try {
-          const result = await act("playground/share", { session: session.value, answer_id: selected.value.id, chat_id: group.value });
-          shareKey.value = result.key; shareStatus.value = "正在发送到群…";
-          selected.value = null;
-        } catch (e) {} finally { loading.value = false; }
+          const r = await act("playground/share", { session: session.value, answer_id: share.on.id, chat_id: share.group });
+          share.key = r.key; share.status = "正在发送到群…"; share.on = null;
+        } catch (e) { /* act 已提示 */ } finally { share.busy = false; }
       }
       async function pollShare() {
-        if (!shareKey.value || !session.value) return;
+        if (!share.key || !session.value) return;
         try {
-          const d = await api("playground/share-status", { session: session.value, key: shareKey.value });
-          if (d.state === "sent") { shareStatus.value = "已发送到群"; shareKey.value = ""; }
-          else if (d.state !== "pending") { shareStatus.value = "发送未完成：" + (d.error || d.state); shareKey.value = ""; }
-          else if (d.error) shareStatus.value = "发送失败，正在重试：" + d.error;
-        } catch (e) { shareStatus.value = "发送状态查询失败：" + e.message; }
+          const d = await api("playground/share-status", { session: session.value, key: share.key });
+          if (d.state === "sent") { share.status = "已发送到群"; share.key = ""; setTimeout(() => { if (!share.key) share.status = ""; }, 4000); }
+          else if (d.state !== "pending") { share.status = "发送未完成：" + (d.error || d.state); share.key = ""; }
+          else if (d.error) share.status = "发送失败，正在重试：" + d.error;
+        } catch (e) { share.status = "发送状态查询失败：" + e.message; }
       }
-      let timer;
-      onMounted(() => { api("playground/groups").then(d => { groups.value = d.groups; }).catch(e => { error.value = "群列表获取失败：" + e.message; }); load(); timer = setInterval(() => { if (!document.hidden) { load(); pollShare(); } }, 2000); });
+      function togglePanel() { panel.value = !panel.value; try { localStorage.setItem("pb-playground-panel", panel.value ? "1" : "0"); } catch (e) { /* 不存也能用 */ } }
+      const shownSteps = (m) => allSteps[m.id] || m.steps.length <= 3 ? m.steps : m.steps.slice(-3);
+      const canShare = (m) => m.role === "assistant" && m.text && m.phase === "done" && (!m.purpose || m.purpose === "result" || m.purpose === "answer");
+
+      let timer, beat = 0;
+      onMounted(() => {
+        api("playground/groups").then(d => { groups.value = d.groups; }).catch(e => { error.value = "群列表获取失败：" + e.message; });
+        loadSessions(); load(true);
+        // 有东西在跑时 2 秒一刷，闲着 6 秒一刷；会话列表 12 秒一刷
+        timer = setInterval(() => { beat++; if (document.hidden) return; if (busy.value || beat % 3 === 0) load(); if (beat % 6 === 0) loadSessions(); pollShare(); }, 2000);
+      });
       onUnmounted(() => clearInterval(timer));
-      return { session, messages, text, sending, loading, groups, group, simulationGroup, selected, box, error, shareStatus, load, send, fresh, choose, share };
+      return { session, sessions, data, messages, text, files, sending, groups, newGroup, dragging, picked, panel, allSteps, error, share, box, picker,
+        focus, focusUser, focusTicket, focusSteps, canSend, fileUrl, open, load, send, paste, drop, choose, rename, remove, run, startShare, doShare,
+        togglePanel, shownSteps, canShare, copy, mdHtml, fmtTime, fmtDur, ago, WORKER, PG_ROUTE_CLS, PG_PHASE, PG_PENDING, MASCOT };
     },
     template: `
-<div class="playground">
-  <div class="homehead"><div><h1>演练场</h1><p class="sub">选择群聊，模拟在该群与 person-bot 对话。</p></div>
-    <el-button :disabled="sending" @click="fresh">新建对话</el-button></div>
-  <div class="practice-group"><span>模拟群聊</span><el-select v-model="simulationGroup" filterable placeholder="先选择一个群" :disabled="!!session || sending" class="practice-group-select"><el-option v-for="g in groups" :key="g.id" :label="g.name" :value="g.id"/></el-select><span class="muted">{{ session ? '新建对话后可切换群聊' : '将使用该群的设置和近期上下文' }}</span></div>
-  <div class="practice card">
-    <div class="practice-feed" ref="box" aria-live="polite">
-      <div v-if="!messages.length" class="practice-empty"><div class="practice-mark">✳</div><h2>从一个问题开始</h2><p>提出问题或描述任务，person-bot 会按现有流程处理。</p></div>
-      <div v-for="m in messages" :key="m.id" class="practice-message" :class="m.role">
-        <div class="practice-label">{{ m.role === 'user' ? '你' : 'person-bot' }}</div>
-        <div class="practice-body">
-          <div v-if="m.ack" class="practice-ack">{{ m.ack }}</div>
-          <div v-if="m.steps && m.steps.length" class="practice-steps">{{ m.steps[m.steps.length - 1] }}</div>
-          <div v-if="m.text" class="practice-text">{{ m.text }}</div>
-          <div v-if="m.note" class="practice-note">{{ m.note }}</div>
-          <div v-if="m.role === 'assistant' && m.phase === 'running' && !m.text" class="muted">正在处理…</div>
-          <el-button v-if="m.role === 'assistant' && m.text && m.phase === 'done' && (!m.purpose || m.purpose === 'result' || m.purpose === 'answer')" text type="primary" size="small" @click="choose(m)">发送到群</el-button>
-        </div>
+<div class="pg" :class="{'no-panel': !panel}">
+  <aside class="pg-list">
+    <div class="pg-list-head"><h1>演练场</h1><el-button size="small" type="primary" :disabled="sending" @click="open('')">＋ 新建对话</el-button></div>
+    <p class="sub">在网页上模拟某个群里的对话，走真实的 router 和 worker，不会自动发到群里。</p>
+    <div class="pg-sessions">
+      <div v-if="!sessions.length" class="muted fs12">还没有对话</div>
+      <div v-for="s in sessions" :key="s.id" class="pg-item" :class="{on: s.id === session}" @click="open(s.id)">
+        <div class="t ell">{{ s.title }}</div>
+        <div class="m ell">{{ s.chat_name || '未选群' }} · {{ s.count }} 条 · {{ ago(s.last_at) }}</div>
+        <span class="ops"><button title="重命名" @click.stop="rename(s)">✎</button><button title="删除" @click.stop="remove(s)">✕</button></span>
       </div>
     </div>
-    <div v-if="shareStatus" class="practice-share-status" role="status">{{ shareStatus }}</div>
-    <div v-if="error" class="practice-error">{{ error }} <button @click="load">重试</button></div>
-    <div class="practice-compose"><el-input v-model="text" type="textarea" :rows="3" maxlength="12000"  :disabled="!simulationGroup" placeholder="输入群聊消息，按 Ctrl / ⌘ + Enter 发送" @keydown.ctrl.enter.prevent="send" @keydown.meta.enter.prevent="send"/>
-      <div class="practice-actions"><span>网页对话不会自动发送到群</span><el-button type="primary" :loading="sending" :disabled="!text.trim() || !simulationGroup" @click="send">发送</el-button></div></div>
-  </div>
-  <el-dialog :model-value="!!selected" title="发送回答到群" width="440px" @close="selected = null">
+  </aside>
+  <section class="pg-chat card" :class="{dragging}" @dragover.prevent="dragging = true" @dragleave.prevent="dragging = false" @drop.prevent="drop">
+    <header class="pg-head">
+      <template v-if="session && data"><div class="ell"><b>{{ data.title }}</b><span class="muted"> · 模拟群：{{ data.chat_name || '未选群' }}</span></div></template>
+      <template v-else><span>模拟哪个群</span><el-select v-model="newGroup" filterable size="small" placeholder="先选择一个群" class="pg-group"><el-option v-for="g in groups" :key="g.id" :label="g.name" :value="g.id"/></el-select>
+        <span class="muted fs12">用这个群的设置和近期群聊上下文</span></template>
+      <el-button size="small" text class="pg-panel-btn" @click="togglePanel">{{ panel ? '收起幕后 ›' : '‹ 幕后' }}</el-button>
+    </header>
+    <div class="pg-feed" ref="box" aria-live="polite">
+      <div v-if="!messages.length" class="pg-empty"><img :src="MASCOT + 'avatar.webp'" alt="" width="56" height="56"><h2>从一个问题开始</h2>
+        <p>像在群里 @ 机器人一样提问或派活，可以粘贴截图、拖文件进来。</p></div>
+      <div v-for="m in messages" :key="m.id" class="pg-msg" :class="[m.role, {picked: focus && focus.id === m.id}]" @click="picked = m.id">
+        <div class="pg-avatar" v-if="m.role === 'assistant'"><img :src="MASCOT + 'avatar.webp'" alt="person-bot"></div>
+        <div class="pg-col">
+          <div class="pg-meta">{{ m.role === 'user' ? '你' : 'person-bot' }} · {{ fmtTime(m.at) }}
+            <span v-if="m.role === 'user' && m.route" class="pg-route" :class="PG_ROUTE_CLS[m.route.state]">{{ m.route.label }}<template v-if="m.route.seconds != null"> · {{ fmtDur(m.route.seconds) }}</template></span>
+            <span v-if="m.role === 'assistant' && m.phase !== 'done'" class="pg-route" :class="m.phase === 'running' ? 'run' : m.phase === 'waiting' ? 'ask' : 'bad'">{{ PG_PHASE[m.phase] || m.phase }}</span></div>
+          <div class="pg-bubble">
+            <template v-if="m.role === 'user'">
+              <div v-if="m.text && !(m.files.length && m.text === '（见附件）')" class="pg-text">{{ m.text }}</div>
+              <div v-if="m.files.length" class="pg-files">
+                <template v-for="f in m.files" :key="f.name"><a v-if="f.image" :href="fileUrl(m, f)" target="_blank" class="img" @click.stop><img :src="fileUrl(m, f)" :alt="f.name" loading="lazy"></a>
+                  <a v-else :href="fileUrl(m, f)" target="_blank" class="file" @click.stop>📎 {{ f.name }}</a></template></div>
+            </template>
+            <template v-else>
+              <div v-if="m.ack" class="pg-ack">{{ m.ack }}</div>
+              <ol v-if="m.steps.length" class="pg-steps">
+                <li v-if="m.steps.length > 3 && !allSteps[m.id]" class="more"><a @click.stop="allSteps[m.id] = true">展开前面 {{ m.steps.length - 3 }} 步</a></li>
+                <li v-for="(st, i) in shownSteps(m)" :key="i" :class="{now: m.phase === 'running' && i === shownSteps(m).length - 1}">{{ st }}</li></ol>
+              <div v-if="m.text" class="pg-md" v-html="mdHtml(m.text)"></div>
+              <div v-else-if="m.phase === 'running'" class="pg-typing"><i></i><i></i><i></i></div>
+              <div v-if="m.note" class="pg-note">{{ m.note }}</div>
+              <div v-if="canShare(m)" class="pg-actions"><button @click.stop="startShare(m)">发送到群</button><button @click.stop="copy(m.text)">复制</button></div>
+            </template>
+          </div>
+        </div>
+      </div>
+      <div v-for="p in (data && data.pending) || []" :key="p.todo_id || (p.ticket && p.ticket.id) + p.kind" class="pg-pending todo card">
+        <div class="top"><el-tag disable-transitions size="small" type="primary">{{ PG_PENDING[p.kind] || p.kind }}</el-tag>
+          <b v-if="p.ticket">#{{ p.ticket.short }} {{ p.ticket.title }}</b><b v-else>#{{ p.short }} {{ p.title }}</b></div>
+        <div class="q" v-if="p.kind === 'owner_todo'">{{ p.text }}</div>
+        <div class="q" v-else-if="p.ticket && p.ticket.question">{{ p.ticket.question }}</div>
+        <div class="q" v-else-if="p.ticket && p.ticket.summary">{{ p.ticket.summary }}</div>
+        <ChooseRepo v-if="p.kind === 'choose_repo'" :p="p" @done="load" class="stack"/>
+        <AnswerBox v-if="p.kind === 'answer'" :p="p" @done="load" class="stack"/>
+        <div class="row" v-if="p.kind === 'owner_todo'">
+          <el-button type="primary" size="small" @click="run('owner-todo-done', {todo_id: p.todo_id, choice: 0}, '已按「' + p.options[0] + '」处理')">{{ p.options[0] }}</el-button>
+          <el-button size="small" @click="run('owner-todo-done', {todo_id: p.todo_id, choice: 1}, '已按「' + p.options[1] + '」处理')">{{ p.options[1] }}</el-button></div>
+        <div class="row" v-if="p.kind === 'blocked' || p.kind === 'failed' || p.kind === 'delivery' || p.kind === 'stalled'">
+          <el-button type="primary" size="small" @click="run('retry', {ticket_id: p.ticket.id}, '已安排重试')">↻ 重试</el-button></div>
+      </div>
+    </div>
+    <div v-if="share.status" class="pg-status" role="status">{{ share.status }}</div>
+    <div v-if="error" class="pg-status bad">{{ error }} <button @click="load()">重试</button></div>
+    <footer class="pg-compose">
+      <div v-if="files.length" class="pg-attach">
+        <span v-for="(f, i) in files" :key="i" class="pg-chip" :class="{img: f.image}"><img v-if="f.url" :src="f.url" alt=""><span v-else>📎</span>
+          <span class="n ell">{{ f.name }}</span><button title="去掉" @click="files.splice(i, 1)">✕</button></span></div>
+      <el-input v-model="text" type="textarea" :autosize="{minRows: 2, maxRows: 8}" maxlength="12000" :disabled="!session && !newGroup"
+        :placeholder="!session && !newGroup ? '先在上面选一个要模拟的群' : '输入消息，Ctrl / ⌘ + Enter 发送；可以粘贴截图或把文件拖进来'"
+        @keydown.ctrl.enter.prevent="send" @keydown.meta.enter.prevent="send" @paste="paste"/>
+      <div class="pg-compose-row"><input ref="picker" type="file" multiple hidden @change="choose">
+        <el-button size="small" :disabled="!session && !newGroup" @click="picker.click()">📎 图片或文件</el-button>
+        <span class="muted fs12">最多 6 个，每个不超过 10 MB</span>
+        <el-button type="primary" :loading="sending" :disabled="!canSend" @click="send">发送</el-button></div>
+    </footer>
+    <div v-if="dragging" class="pg-drop">松开鼠标，把文件加到这条消息里</div>
+  </section>
+  <aside class="pg-side card" v-if="panel">
+    <h3>幕后</h3>
+    <div v-if="!focus" class="muted fs12">发一条消息后，这里显示 router 怎么判的、开了哪张工单、worker 走了哪些步骤。点任意一条消息可以切换。</div>
+    <template v-else>
+      <section v-if="focusUser && focusUser.route"><h4>router 研判</h4>
+        <div class="kv"><span>结果</span><b class="pg-route" :class="PG_ROUTE_CLS[focusUser.route.state]">{{ focusUser.route.label }}</b></div>
+        <div class="kv" v-if="focusUser.route.seconds != null"><span>耗时</span><b>{{ fmtDur(focusUser.route.seconds) }}</b></div>
+        <div class="kv" v-if="focusUser.route.category"><span>分类</span><b>{{ focusUser.route.category }}</b></div>
+        <div class="kv" v-if="focusUser.route.reason"><span>理由</span><b>{{ focusUser.route.reason }}</b></div></section>
+      <section v-if="focusTicket"><h4>工单</h4>
+        <div class="kv"><span>编号</span><b class="mono">{{ focusTicket.short }}</b></div>
+        <div class="kv"><span>标题</span><b>{{ focusTicket.title }}</b></div>
+        <div class="kv"><span>类型</span><b>{{ WORKER[focusTicket.worker] }}</b></div>
+        <div class="kv"><span>CLI</span><b>{{ focusTicket.cli }}<template v-if="focusTicket.model"> · {{ focusTicket.model }}</template></b></div>
+        <div class="kv" v-if="focusTicket.directory"><span>目录</span><b class="mono brk">{{ focusTicket.directory }}</b></div>
+        <div class="kv"><span>状态</span><b>{{ focusTicket.stage_label }}<template v-if="focusTicket.worker_s"> · 已用 {{ fmtDur(focusTicket.worker_s) }}</template></b></div>
+        <Cmd v-if="focusTicket.attach" :text="focusTicket.attach"/></section>
+      <section v-if="focusSteps.length"><h4>worker 的步骤 <span class="muted">{{ focusSteps.length }}</span></h4>
+        <ol class="pg-timeline"><li v-for="(st, i) in focusSteps" :key="i">{{ st }}</li></ol></section>
+      <div v-if="focusUser && !focusUser.route && !focusTicket" class="muted fs12">这条消息还没有研判记录。</div>
+    </template>
+  </aside>
+  <el-dialog :model-value="!!share.on" title="发送回答到群" width="440px" @close="share.on = null">
     <p class="muted">选择接收这条回答的群。发送后将进入消息队列。</p>
-    <el-select v-model="group" filterable placeholder="选择群聊" style="width:100%"><el-option v-for="g in groups" :key="g.id" :label="g.name" :value="g.id"/></el-select>
-    <template #footer><el-button @click="selected = null">取消</el-button><el-button type="primary" :loading="loading" :disabled="!group" @click="share">发送</el-button></template>
+    <el-select v-model="share.group" filterable placeholder="选择群聊" class="w100"><el-option v-for="g in groups" :key="g.id" :label="g.name" :value="g.id"/></el-select>
+    <template #footer><el-button @click="share.on = null">取消</el-button><el-button type="primary" :loading="share.busy" :disabled="!share.group" @click="doShare">发送</el-button></template>
   </el-dialog>
 </div>`,
   };
@@ -1329,8 +1530,8 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     ["空闲", {}],
     ["空闲时的小动作（随机轮换）", { fun: true }],
     ["router 研判中", { evaluating: 1 }],
-    ["派给 Claude", { active: [{ id: "d1", short: "T-0101", title: "查一下登录报错", cli: "claude", stage: "working" }] }],
-    ["再派给 Codex 和 DeepSeek", { active: [{ id: "d1", short: "T-0101", title: "查一下登录报错", cli: "claude", stage: "working" },
+    ["派给 Claude", { active: [{ id: "d1", short: "T-0101", title: "查一下登录报错", cli: "claude", stage: "working", step: "搜代码里的登录接口" }] }],
+    ["再派给 Codex 和 DeepSeek", { active: [{ id: "d1", short: "T-0101", title: "查一下登录报错", cli: "claude", stage: "working", step: "读登录服务的日志，找 302 跳转的原因" },
       { id: "d2", short: "T-0102", title: "改迁移脚本", cli: "codex", stage: "working" }, { id: "d3", short: "T-0103", title: "群总结", cli: "dsh", stage: "queued" }] }],
     ["worker 有问题要问你", { active: [{ id: "d1", short: "T-0101", title: "查一下登录报错", cli: "claude", stage: "answer" },
       { id: "d2", short: "T-0102", title: "改迁移脚本", cli: "codex", stage: "working" }], pending: [{ kind: "answer", ticket: { short: "T-0101" } }] }],
@@ -1393,6 +1594,8 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       }
       function say(who, text, go) { clearTimeout(tipTimer); tip.value = { who, text, go }; tipTimer = setTimeout(() => { tip.value = null; }, 5000); }
       const view = (a, extra) => ({ ...a, name: WORKER_NAME[a.cli] || a.cli || "worker", wait: WORKER_WAIT[a.stage], queue: WORKER_QUEUE[a.stage], ...extra });
+      // worker 头顶那行字：在等什么，或它最近报的一步（pb step）；没报过就写「处理中」
+      const workerNote = (w) => w.leaving ? (w.ok ? "完成" : "已结束") : w.wait || w.queue || w.step || "处理中";
       // worker 当前该用哪张图：交差 done、等人 ask、排队 wait、干活时在 work / search 之间换；没有那张图就用标准立绘
       const alt = reactive({});
       function workerPose(w) {
@@ -1440,7 +1643,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         if (badCli.value) return say("router", alertText.value, "config/agents");
         say("router", summary());
       }
-      function clickWorker(w) { if (!moved) say(w.id, w.short + " " + (w.title || "") + " · " + (w.wait || w.queue || "处理中"), "tickets"); }
+      function clickWorker(w) { if (!moved) say(w.id, w.short + " " + (w.title || "") + " · " + workerNote(w), "tickets"); }
       function follow() { const t = tip.value; if (t && t.go) { emit("go", t.go); tip.value = null; } else if (alertText.value && !flash.value) clickRouter(); }
 
       // 拖动：按住 router 拖到别处，位置记在浏览器里
@@ -1504,7 +1707,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         }, 20000);
       });
       onUnmounted(() => { up(); [blinkTimer, flashTimer, tipTimer, demoTimer, funTimer, funOff, ...timers].forEach(clearTimeout); clearInterval(minute); clearInterval(ping); });
-      return { MASCOT, POSES, FUN_POSES, WORKER_POSES, workerPose, blinking, setMascotOn, prefs, pose, steady, routerSay, tip, shown, more, missing, menu, pending, demoName, pinging, alertText,
+      return { MASCOT, POSES, FUN_POSES, WORKER_POSES, workerPose, workerNote, blinking, setMascotOn, prefs, pose, steady, routerSay, tip, shown, more, missing, menu, pending, demoName, pinging, alertText,
         clickRouter, clickWorker, follow, down, collapse, reset, playDemo, stopDemo, holdDemo, nextDemo, demoHold };
     },
     template: `
@@ -1516,23 +1719,22 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     <div v-if="demoName" class="mascot-demo">{{ demoName }} <button @click="holdDemo">{{ demoHold ? '继续' : '暂停' }}</button><button @click="nextDemo">下一个</button><button @click="stopDemo">停止</button></div>
     <div class="mascot-stage">
       <span v-if="more" class="mascot-more" title="还有工单在处理">+{{ more }}</span>
-      <div v-for="w in shown" :key="w.id + (w.leaving ? '-out' : '')" class="mascot-worker"
-           :class="{entering: w.entering, leaving: w.leaving, waiting: w.wait, queued: w.queue, working: !w.wait && !w.queue && !w.leaving, pinging: pinging === w.id}"
+      <div v-for="(w, i) in shown" :key="w.id + (w.leaving ? '-out' : '')" class="mascot-worker"
+           :class="{['lv' + (shown.length - 1 - i) % 3]: true, entering: w.entering, leaving: w.leaving, waiting: w.wait, queued: w.queue, working: !w.wait && !w.queue && !w.leaving, pinging: pinging === w.id}"
            @click="clickWorker(w)" :title="w.short + ' · ' + w.name">
         <div v-if="tip && tip.who === w.id" class="mascot-bubble" @click.stop="follow">{{ tip.text }}</div>
         <span v-if="w.entering" class="mascot-card in">{{ w.short }}</span>
         <span v-if="w.leaving" class="mascot-card out">{{ w.ok ? '✓' : '×' }}</span>
         <span v-if="pinging === w.id" class="mascot-card ping">…</span>
-        <span v-if="w.wait" class="mascot-mark ask" :title="w.wait">?</span>
-        <span v-else-if="w.queue" class="mascot-mark wait" :title="w.queue">⏳</span>
-        <span v-else-if="!w.leaving" class="mascot-mark typing" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div v-if="!(tip && tip.who === w.id)" class="mascot-note" :class="{ask: w.wait, wait: w.queue, done: w.leaving}">
+          <b>{{ w.short }}</b><span :key="workerNote(w)" class="txt">{{ workerNote(w) }}</span>
+          <span v-if="!w.wait && !w.queue && !w.leaving" class="typing" aria-hidden="true"><i></i><i></i><i></i></span></div>
         <div v-if="!missing[w.cli]" class="mascot-art">
           <img class="std" :class="{on: !workerPose(w)}" :src="MASCOT + 'worker-' + w.cli + '.webp'" :alt="w.name" draggable="false" @error="missing[w.cli] = true">
           <template v-for="p in WORKER_POSES" :key="p"><img v-if="!missing[w.cli + '-' + p]" :class="{on: workerPose(w) === p}"
             :src="MASCOT + 'worker-' + w.cli + '-' + p + '.webp'" alt="" draggable="false" @error="missing[w.cli + '-' + p] = true"></template>
         </div>
         <span v-else class="mascot-chip">{{ w.name }}</span>
-        <span class="mascot-tag">{{ w.short }}</span>
       </div>
       <div class="mascot-router" :class="'is-' + pose" @pointerdown="down" @click="clickRouter" @contextmenu.prevent="menu = !menu" title="点一下看状态，右键更多，可拖动">
         <div v-if="routerSay" class="mascot-bubble" :class="{alert: alertText && routerSay === alertText}" @click.stop="follow">{{ routerSay }}</div>
@@ -1607,7 +1809,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     <div class="foot" v-if="home">{{ home.health.state === 'ok' ? '● 运行正常' : home.health.state === 'paused' ? '⏸ 已暂停处理' : '● ' + home.health.reasons[0] }}<br>
       规则版本 v{{ home.policy_version }} · worker {{ home.slots.auto.used }}/{{ home.slots.auto.limit }}</div>
   </aside>
-  <main class="main" :class="{'home-main': page === 'home', 'config-main': page === 'config'}">
+  <main class="main" :class="{'home-main': page === 'home', 'config-main': page === 'config', 'pg-main': page === 'playground'}">
     <div v-if="loadError" class="refresh-error" role="alert"><span>{{ loadError }}</span><el-button size="small" :loading="loading" @click="loadHome">重试</el-button></div>
     <Home v-if="page === 'home'" :data="home" :loading="refreshing || (loading && !home)" :updated-at="updatedAt" @refresh="refresh" @go="go"/>
     <Playground v-else-if="page === 'playground'"/>

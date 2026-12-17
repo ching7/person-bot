@@ -303,6 +303,10 @@ class Admin:
             return self.playground.share_status(q.get("session"), q.get("key"))
         if name == "playground/groups":
             return self.playground.groups()
+        if name == "playground/sessions":
+            return self.playground.sessions()
+        if name == "playground/file":
+            return self.playground.file(q.get("session"), q.get("trigger"), q.get("name"))
         if name == "repairs":  # 配置页「CLI 与模型」的修复记录
             return 200, {"repairs": self.repairs.history() if self.repairs else []}
         if name == "people":
@@ -336,6 +340,10 @@ class Admin:
                 return self.playground.send(body, now)
             if name == "playground/share":
                 return self.playground.share(body, now)
+            if name == "playground/rename":
+                return self.playground.rename(body)
+            if name == "playground/delete":
+                return self.playground.delete(body)
             if name == "config":
                 changes = body.get("changes") or {}
                 bad = set(changes) - EDITABLE

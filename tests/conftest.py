@@ -3,6 +3,13 @@ import pytest
 from person_bot.store import Store
 
 
+@pytest.fixture(autouse=True)
+def no_codex_wrapper(monkeypatch, tmp_path):
+    """测试不依赖本机有没有 codex 专线包装脚本、代理端口通不通。"""
+    monkeypatch.setattr("person_bot.agents.codex.WRAPPER", tmp_path / "no-such-wrapper")
+    monkeypatch.setattr("person_bot.config.LOCAL_PROXY_ONLY", False)
+
+
 @pytest.fixture
 def store(tmp_path):
     s = Store(tmp_path / "state")

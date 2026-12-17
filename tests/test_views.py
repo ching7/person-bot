@@ -74,8 +74,15 @@ def test_home_lists_active_tickets_and_evaluating_for_mascot(env):
     tid = accept(env)
     h = env.views.home()
     [a] = h["active"]
-    assert a == {"id": tid, "short": "T-0001", "title": "查客户", "cli": "claude", "worker": "qa", "stage": a["stage"]}
+    assert a == {"id": tid, "short": "T-0001", "title": "查客户", "cli": "claude", "worker": "qa", "stage": a["stage"], "step": None}
     assert a["stage"] in ("working", "queued")
+    from person_bot.cards import Cards
+    cards = Cards(env.store, env.effects, env.outbox)
+    with env.store.tx() as tx:   # worker 报了进度：带上最近一步
+        cards.open(tx, trigger=trig("om_1", chat="oc_g", thread="oc_g:om_1"), ticket_id=tid, worker="qa", ack="收到", now=NOW - 400)
+        cards.step(tx, tid, "搜代码", NOW - 300)
+        cards.step(tx, tid, "读日志", NOW - 200)
+    assert env.views.home()["active"][0]["step"] == "读日志"
     env.tickets.report(tid, Report(ReportState.ready, "好了", NOW - 100), NOW - 100)
     assert env.views.home()["active"] == []   # 交差后不再算进行中
 

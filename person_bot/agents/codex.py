@@ -7,6 +7,7 @@ import shlex
 import tomllib
 from pathlib import Path
 
+from .. import config
 from .base import CliAdapter, read_texts
 
 # router 模式：文件只读，允许本机 pb 和公司域名；钩子拒绝阻塞等待。
@@ -20,6 +21,28 @@ LOCKED = ["-c", f'default_permissions="{PROFILE}"',
 # 这些功能会带来钩子之外的工具（插件、MCP、子代理、看图等），一律关掉
 DISABLED = ("plugins", "apps", "browser_use", "computer_use", "multi_agent", "image_generation", "memories", "goals",
             "view_image")
+
+
+# 本机给 codex 配了专线包装脚本时（`<脚本> run <codex 参数>`，自己设好代理再 exec codex），服务也经它启动。
+# 终端里的 codex 是 ~/.zshrc 里包了这层的函数，而 tmux 和子进程不读 ~/.zshrc，直接调二进制走的是另一条线路：
+# 2026-12-17 直连报 workspace routing discovery timed out，同一时刻经专线 16 秒正常。
+WRAPPER = Path("~/.cx-line/cxline").expanduser()
+
+
+def line_problem() -> str | None:
+    """codex 现在不能按规定的线路启动时，返回原因；否则 None。"""
+    if WRAPPER.is_file() or not config.LOCAL_PROXY_ONLY:
+        return None
+    return f"codex 专线脚本不在（{WRAPPER}），按规定不直连"
+
+
+def launcher() -> list[str]:
+    if WRAPPER.is_file():
+        return [str(WRAPPER), "run"]
+    if not config.LOCAL_PROXY_ONLY:
+        return ["codex"]
+    # 不悄悄退回直连：窗格里留下原因后退出，巡检会按「CLI 起不来」处理
+    return ["/bin/sh", "-c", 'echo "$0" >&2; exit 1', line_problem()]
 
 
 class CodexAdapter(CliAdapter):
@@ -75,14 +98,16 @@ class CodexAdapter(CliAdapter):
                                   ("Stop", "codex-stop"), ("Interrupt", "codex-interrupt"), ("PreToolUse", "codex-tool")):
                 command = json.dumps(shlex.join([str(pb), "hook", source]), ensure_ascii=False)
                 opts += ["-c", f'hooks.{event}=[{{hooks=[{{type="command", command={command}}}]}}]']
+        head = launcher()
         if resume:
-            argv = ["codex", "resume", session_id, *mode, *opts]
+            argv = [*head, "resume", session_id, *mode, *opts]
         else:
-            argv = ["codex", *mode, *opts, first_message]
+            argv = [*head, *mode, *opts, first_message]
+        at = len(head)
         if effort:
-            argv[1:1] = ["-c", "model_reasoning_effort=" + json.dumps(effort)]
+            argv[at:at] = ["-c", "model_reasoning_effort=" + json.dumps(effort)]
         if model:
-            argv[1:1] = ["-m", model]
+            argv[at:at] = ["-m", model]
         return argv
 
     def _mcp_off(self) -> list[str]:

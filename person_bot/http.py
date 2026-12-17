@@ -68,7 +68,9 @@ def start_http_server(port: int, *, snapshot: Callable[[], dict],
                 except Exception as e:
                     log.exception("api %s 出错", path)
                     code, data = 500, {"error": str(e)}
-                if isinstance(data, str):
+                if isinstance(data, tuple):   # (字节, 类型)：演练场里的附件原件
+                    self._raw(code, data[0], data[1])
+                elif isinstance(data, str):
                     self._raw(code, data.encode("utf-8-sig"), "text/csv; charset=utf-8")
                 else:
                     self._json(code, data)

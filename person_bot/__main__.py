@@ -171,7 +171,7 @@ def build(state: Path, port: int, creds: tuple[str, str]) -> SimpleNamespace:
     probe = lambda name: probe_all(app.store, time.time(), only=name, models=app.configs.current().probe_model)
     app.repairs = Repairs(app.store, app.configs, app.outbox, probe, prompt=ROOT / "prompts" / "repair.md")
     app.intake = Intake(app.store, app.configs, app.tickets, repairs=app.repairs)
-    app.playground = Playground(app.store, app.configs, app.intake, app.outbox)
+    app.playground = Playground(app.store, app.configs, app.intake, app.outbox, files_root=state / "attachments")
     app.evals = Evals(app.store, app.configs, app.tickets, app.outbox, repos=app.repos, cards=app.cards)
     app.api = FeishuApi(*creds)
     app.cardsync = CardSync(app.store, app.cards, app.effects, app.api)
@@ -214,6 +214,7 @@ def build(state: Path, port: int, creds: tuple[str, str]) -> SimpleNamespace:
     app.views = Views(app.store, app.configs, app.tickets, app.relay, router_info=app.router.info,
                       running_turns=app.executor.running_turns, snapshot=snapshot,
                       sessions=tmux.sessions)
+    app.playground.views = app.views
     app.admin = Admin(app.store, app.evals, app.tickets, configs=app.configs, shadow=app.executor.shadow,
                       outbox=app.outbox, relay=app.relay, views=app.views, router_commands=app.router_commands,
                       probe=probe, repairs=app.repairs, tmux=tmux,

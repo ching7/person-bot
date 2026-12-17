@@ -333,3 +333,33 @@ def test_mascot_blink_overlays_eyes_and_has_switch():
     assert ".mascot-router>img.blink{z-index:2;transition:none" in html
     assert "transition:opacity 0s .2s" in html   # 旧姿势等新姿势完全显示后再撤
     assert 'localStorage.getItem("pb-mascot-on")' in js and 'class="side-switch"' in js and "setMascotOn(false)" in js
+
+
+@pytest.mark.skipif(not Path(NODE).exists(), reason="没有 node")
+def test_markdown_renders_and_escapes_html():
+    """演练场里 worker 的回答按 Markdown 显示；原文里的 HTML 一律转义，链接只认 http(s)。"""
+    code = r"""
+const { mdHtml } = require(process.argv[1]);
+const assert = require('node:assert');
+const h = mdHtml('**结论**：用 `a<b>` 即可\n\n- 第一条\n- 第二条 *强调*\n\n1. 甲\n2. 乙\n\n| 列 | 值 |\n| --- | --- |\n| x | 1 |\n\n```\nrm -rf <dir>\n```\n> 引用');
+assert.ok(h.includes('<p><b>结论</b>：用 <code>a&lt;b&gt;</code> 即可</p>'), h);
+assert.ok(h.includes('<ul><li>第一条</li><li>第二条 <i>强调</i></li></ul>') && h.includes('<ol><li>甲</li><li>乙</li></ol>'), h);
+assert.ok(h.includes('<table><thead><tr><th>列</th><th>值</th></tr></thead><tbody><tr><td>x</td><td>1</td></tr></tbody></table>'), h);
+assert.ok(h.includes('<pre><code>rm -rf &lt;dir&gt;</code></pre>') && h.includes('<blockquote>引用</blockquote>'), h);
+const x = mdHtml('<img src=x onerror=alert(1)> [点我](javascript:alert(1)) [文档](https://a.example/b?c=1&d=2)');
+assert.ok(!x.includes('<img') && !x.includes('href="javascript'), x);
+assert.ok(x.includes('<a href="https://a.example/b?c=1&amp;d=2" target="_blank" rel="noopener">文档</a>'), x);
+assert.strictEqual(mdHtml(''), '');
+"""
+    r = subprocess.run([NODE, "-e", code, str(WEB / "app.js")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+
+
+def test_playground_layout_and_upload_wired():
+    js = (WEB / "app.js").read_text()
+    for part in ('class="pg-list"', 'class="pg-feed"', 'class="pg-side card"', 'v-html="mdHtml(m.text)"', '@paste="paste"',
+                 '@drop.prevent="drop"', 'type="file" multiple hidden', "playground/sessions", "playground/rename", "playground/delete",
+                 '<AnswerBox v-if="p.kind === \'answer\'" :p="p" @done="load"'):
+        assert part in js, part
+    html = (WEB / "admin.html").read_text()
+    assert ".pg{display:grid" in html and "practice" not in html and "practice" not in js

@@ -56,6 +56,12 @@ class Attachments:
 
     def local(self, trigger_id: str) -> list[Path]:
         """下载（已有就复用）并返回本地路径；失败的记下原因，供 describe 说明。"""
+        with self.store.tx() as tx:
+            row = tx.get("trigger", trigger_id)
+        if row and row.get("source") == "web":   # 演练场发的附件上传时就存在本地了
+            folder = self.root / row["source_ref"]
+            self._errors[trigger_id] = []
+            return sorted(p for p in folder.iterdir() if p.is_file()) if folder.is_dir() else []
         mid, items = self._list(trigger_id)
         paths, errors = [], []
         for att in items:

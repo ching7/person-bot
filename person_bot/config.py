@@ -14,6 +14,9 @@ LAUNCH_SETTINGS = {"router_cli", "router_model", "router_effort", "worker_cli", 
 TEAM_PROMPT_LIMIT = 2000
 AUTO_CLI = "auto"   # worker_cli 的特殊值：接单时按近期探测耗时选最快的 CLI
 
+# 对外的 AI CLI（claude、codex）是否必须经本机代理出网。True：代理没配、端口不通或 codex 专线脚本不在时，
+# 探测直接判「跑不通」，worker 也不退回直连。没有本机代理的环境设成 False。
+LOCAL_PROXY_ONLY = False
 OWNER_OPEN_ID = "ou_00000000000000000000000000000001"
 
 
