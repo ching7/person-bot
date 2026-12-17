@@ -396,3 +396,51 @@ def test_conversation_rows_carry_group_chat_for_linking(env):
     accept(env)
     rows = env.views.conversations({})["rows"]
     assert rows and rows[0]["chat"] == "oc_g"
+
+
+def test_owner_todo_shows_in_pending_until_owner_replies_done_in_dm(env):
+    """worker 留给本人的事：进后台「待处理」；本人私聊回「已处理」后消失，并收到一句回执。"""
+    from conftest import trig
+    from person_bot.model import Addressed, Report, ReportState
+    t0 = trig("om_todo", actor=ME, addressed=Addressed.mention_bot)
+    with env.store.tx() as tx:
+        tx.put("trigger", t0.id, t0.to_json(), at=t0.at)
+        t = env.tickets.accept(tx, trigger=t0, policy_version=1, now=10.0, item={
+            "eval_id": "ev-todo", "worker": "qa", "cli": "claude", "title": "改脚本", "category": "其他"})
+    env.tickets.report(t.id, Report(ReportState.ready, "结论", 20.0, owner_todo="确认对外口径"), 20.0)
+    pending = [p for p in env.views.home(30.0)["pending"] if p["kind"] == "owner_todo"]
+    assert len(pending) == 1 and pending[0]["text"] == "确认对外口径" and pending[0]["short"] == "T-0001"
+    assert pending[0]["options"] == ["已处理", "不处理"]                  # 页面按这两个选项画按钮
+
+    # 普通私聊不算回执
+    assert env.intake.receive(trig("om_chat", actor=ME, chat_type="p2p", text="已处理的那个问题再看下", at=40.0), 40.0) != "owner-todo"
+    assert env.intake.receive(trig("om_done", actor=ME, chat_type="p2p", text="确认", at=50.0), 50.0) == "owner-todo"
+    assert [p for p in env.views.home(60.0)["pending"] if p["kind"] == "owner_todo"] == []
+    with env.store.tx() as tx:
+        notices = [r["text"] for r in tx.select("outbox") if r["purpose"] == "notice"]
+    assert any("T-0001 已按「已处理」处理" in x for x in notices)
+
+
+@pytest.mark.parametrize("said,choice", [("1", 0), ("确认", 0), ("同意", 0), ("放行", 0), ("好的", 0), ("OK", 0),
+                                         ("1 T-0001", 0), ("放行，发给对方", 0),
+                                         ("2", 1), ("不发", 1), ("拒绝", 1), ("T-0001 2", 1)])
+def test_owner_dm_quick_replies_pick_one_of_two_options(env, said, choice):
+    from conftest import trig
+    from person_bot.model import Addressed, Report, ReportState
+    t0 = trig("om_q", actor=ME, addressed=Addressed.mention_bot)
+    with env.store.tx() as tx:
+        tx.put("trigger", t0.id, t0.to_json(), at=t0.at)
+        t = env.tickets.accept(tx, trigger=t0, policy_version=1, now=10.0, item={
+            "eval_id": "ev-q", "worker": "qa", "cli": "claude", "title": "发文件", "category": "其他"})
+        env.tickets.add_owner_todo(tx, t, "文件 db.env 被拦下，是否放行？", 20.0, options=("放行，发给对方", "不发"),
+                                   action={"type": "file", "path": "/tmp/none/db.env", "name": "db.env"})
+    assert env.intake.receive(trig("om_r", actor=ME, chat_type="p2p", text=said, at=50.0), 50.0) == "owner-todo"
+    with env.store.tx() as tx:
+        todo = (tx.kv_get("owner-todos") or [])[-1]
+        released = tx.kv_get("file-releases") or []
+    assert todo["choice"] == choice and todo["done_at"] == 50.0
+    assert len(released) == (1 if choice == 0 else 0)
+
+
+def test_home_carries_page_build_for_auto_reload(env):
+    assert env.views.home(1.0)["build"] > 0

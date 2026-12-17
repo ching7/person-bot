@@ -75,6 +75,8 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     queued: "info", idle: "info", working: "success", ended: "info" };
   const WORKER = { coding: "编码", qa: "问答", summary: "群总结" };
   const CLI_STATUS = { warn: "身份异常", broken: "跑不通", missing: "未安装", error: "出错", timeout: "超时" };
+  const REPAIR_STATE = { fixed: ["已修复", "success"], failed: ["修复失败", "danger"], pending: ["等待确认", "warning"], manual: ["需人工处理", "warning"],
+    approved: ["等待执行", "primary"], running: ["执行中", "primary"], rejected: ["已拒绝", "info"], resolved: ["已自行恢复", "info"] };
   const END = { completed: "已完成", merged: "PR 已合并", closed: "PR 已关闭", dropped: "无需处理", stopped: "已停止", failed: "失败" };
 
   const Cmd = {
@@ -281,7 +283,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     emits: ["refresh", "go"],
     setup(props, { emit }) {
       const pendingTitle = (p) => ({ answer: "等你回答", review: "等你审阅", blocked: "受阻", failed: "失败",
-        delivery: "投递失败", unavailable: "研判失败", outbox: "回复发送失败", choose_repo: "选仓库", relay: "router 漏收", stalled: "疑似卡住" })[p.kind];
+        delivery: "投递失败", unavailable: "研判失败", outbox: "回复发送失败", choose_repo: "选仓库", relay: "router 漏收", stalled: "疑似卡住", owner_todo: "等你处理" })[p.kind];
       const cls = (p) => ({ review: "info", outbox: "bad", delivery: "bad", failed: "bad", unavailable: "warn", blocked: "warn", relay: "bad", stalled: "warn" })[p.kind] || "";
       const unavailableReason = (r) => ({ timeout: "router 多次超时没有决定", policyChanged: "规则已变更",
         relayDropped: "消息多次送进 router 都没被确认，已移出研判" })[r] || r;
@@ -324,16 +326,18 @@ if (typeof window !== "undefined" && window.Vue) (function () {
             <span class="time">{{ r.when }}</span></div>
         </div>
       </template>
-      <div v-for="p in data.pending" :key="p.msg_id || (p.ticket && p.ticket.id) || p.decision_id || p.key" class="todo" :class="cls(p)">
+      <div v-for="p in data.pending" :key="p.todo_id || p.msg_id || (p.ticket && p.ticket.id) || p.decision_id || p.key" class="todo" :class="cls(p)">
         <div class="top">
           <el-tag disable-transitions size="small" :type="cls(p) === 'bad' ? 'danger' : cls(p) === 'warn' ? 'warning' : cls(p) === 'info' ? 'info' : 'primary'">{{ pendingTitle(p) }}</el-tag>
           <b v-if="p.ticket && p.ticket.short">#{{ p.ticket.short }} {{ p.ticket.title }}</b>
           <b v-else-if="p.kind === 'unavailable'">{{ p.where }} · {{ p.trigger_ids.length }} 条消息</b>
           <b v-else-if="p.kind === 'outbox'">{{ p.purpose }} 回复</b>
           <b v-else-if="p.kind === 'relay'">工单报告</b>
+          <b v-else-if="p.kind === 'owner_todo'">#{{ p.short }} {{ p.title }}</b>
           <span class="who"><template v-if="p.ticket && p.ticket.who">{{ p.ticket.who }} · {{ WORKER[p.ticket.worker] }} · </template>{{ ago(p.since, data.now) }}</span>
         </div>
         <div class="q" v-if="p.kind === 'relay'">router 没收到这张工单的报告，结果还没告诉对方。</div>
+        <div class="q" v-else-if="p.kind === 'owner_todo'">{{ p.text }}<div class="muted" v-if="p.where">来自：{{ p.where }}</div></div>
         <div class="q" v-else-if="p.kind === 'stalled'">已经 {{ fmtDur(data.now - p.since) }} 没有任何活动（工具调用、步骤汇报），可能卡住，也可能在跑长命令。attach 进去看一眼。
           <div class="mono muted" v-if="p.error">画面报错：{{ p.error }}</div></div>
         <div class="q" v-else-if="p.kind === 'answer' || p.kind === 'choose_repo'">{{ p.ticket.question }}</div>
@@ -357,6 +361,10 @@ if (typeof window !== "undefined" && window.Vue) (function () {
           <template v-if="p.kind === 'unavailable'">
             <el-button type="primary" size="small" @click="run('requeue', {trigger_ids: p.trigger_ids, decision_id: p.decision_id}, '已重新排队研判')">↻ 重新研判</el-button>
             <el-button size="small" text @click="run('dismiss', {decision_id: p.decision_id}, '已忽略')">忽略</el-button>
+          </template>
+          <template v-if="p.kind === 'owner_todo'">
+            <el-button type="primary" size="small" @click="run('owner-todo-done', {todo_id: p.todo_id, choice: 0}, '已按「' + p.options[0] + '」处理')">{{ p.options[0] }}</el-button>
+            <el-button size="small" @click="run('owner-todo-done', {todo_id: p.todo_id, choice: 1}, '已按「' + p.options[1] + '」处理')">{{ p.options[1] }}</el-button>
           </template>
           <template v-if="p.kind === 'relay'">
             <el-button type="primary" size="small" @click="run('relay-retry', {msg_id: p.msg_id}, '已重新送给 router')">↻ 重新送给 router</el-button>
@@ -591,7 +599,8 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     props: ["tab", "focus"],
     emits: ["tab"],
     setup(props, { emit }) {
-      const data = ref(null), form = ref(null), checks = ref({}), clis = ref([]), probing = ref(false);
+      const data = ref(null), form = ref(null), checks = ref({}), clis = ref([]), repairs = ref([]), repairDrawer = ref(false), probing = ref(false);
+      const repairWaiting = computed(() => repairs.value.filter((r) => r.state === "pending").length);
       const tabName = computed({ get: () => { const t = TAB_ALIAS[props.tab] || props.tab; return CONFIG_TABS.some((x) => x[0] === t) ? t : "whitelist"; },
         set: (v) => emit("tab", v) });
       const tabLabel = computed(() => CONFIG_TABS.find((t) => t[0] === tabName.value)[1]);
@@ -599,7 +608,9 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         data.value = await api("config");
         form.value = JSON.parse(JSON.stringify(data.value.config));
         clis.value = (await api("home")).clis;
+        loadRepairs();
       }
+      async function loadRepairs() { repairs.value = (await api("repairs")).repairs; }
       onMounted(load);
       async function save(changes, note) {
         const r = await act("config", { changes, base_version: data.value.config.version, note }, "已保存");
@@ -684,7 +695,13 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         await act("directories", { directories: form.value.directories, base_version: data.value.config.version }, "已保存");
         load();
       }
-      async function probe(name) { probing.value = true; try { clis.value = (await act("probe", { name })).clis; } finally { probing.value = false; } }
+      async function probe(name) { probing.value = true; try { clis.value = (await act("probe", { name })).clis; loadRepairs(); } finally { probing.value = false; } }
+      const repairOpen = (name) => repairs.value.some((r) => r.name === name && ["pending", "manual", "approved", "running"].includes(r.state));
+      async function askRepair(name) { await act("repair", { name }, "已安排诊断，几分钟后刷新查看修复记录"); }
+      async function decideRepair(row, approve) {
+        if (approve && !(await confirm("在本机依次执行：\n" + row.commands.join("\n")))) return;
+        try { await act("repair-decide", { id: row.id, approve }, approve ? "已同意，稍后执行" : "已拒绝"); } finally { loadRepairs(); }
+      }
       async function rollback(v) {
         if (!(await confirm("回滚到 v" + v + "？会生成一个新版本，进行中的研判会作废重排。"))) return;
         await act("rollback", { version: v, base_version: data.value.config.version }, "已回滚"); load();
@@ -877,7 +894,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       return { saveTab, data, form, checks, clis, probing, tabName, tabLabel, CONFIG_GROUPS, TAB_GROUP, wl, dirs, envs, addEnv, editEnv, removeEnv, saveEnv, testEnv, testEdit, envChecks, envEdit, envLogin, isUrl, genKey, copy, hist, box, height,
         refreshing, reposText, refreshRepos, checkDirs, autoPick, setProbeModel,
         repoQuery, repoNs, repoLocal, repoNamespaces, repoRows, repoPage,
-        probe, CLI_STATUS, rollback, addPerson, personInput, searchPeople, selectPerson, addDir, agentRows, agentInfo, efforts, setAgent, runtime, refreshRuntime, checkText, fmtTime, fmtDur,
+        probe, repairs, repairDrawer, repairWaiting, loadRepairs, repairOpen, askRepair, decideRepair, REPAIR_STATE, CLI_STATUS, rollback, addPerson, personInput, searchPeople, selectPerson, addDir, agentRows, agentInfo, efforts, setAgent, runtime, refreshRuntime, checkText, fmtTime, fmtDur,
         RECEIVE, LEFT_REASON, groupQuery, savingGroup, reconciling, noteDrawer, groupRows, isDefault, setGroup, openNote, saveNote, closeNote,
         reconcileText, reconcileNow, groupRowClass, PROMPT_FIELDS, promptKey, promptField, preview, previewTab, previewText, showPreview, defaults };
     },
@@ -899,6 +916,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   <el-button v-if="tabName === 'dirs'" size="small" @click="checkDirs">检测目录</el-button>
   <el-button v-if="tabName === 'agents'" size="small" @click="refreshRuntime">刷新状态</el-button>
   <el-button v-if="tabName === 'agents'" size="small" :loading="probing" @click="probe(null)">↻ 探测本机 CLI</el-button>
+  <el-button v-if="tabName === 'agents'" size="small" :type="repairWaiting ? 'warning' : ''" @click="repairDrawer = true; loadRepairs()">修复记录{{ repairWaiting ? "（" + repairWaiting + " 条待确认）" : "" }}</el-button>
   <el-button v-if="tabName === 'repos'" size="small" :loading="refreshing" @click="refreshRepos">↻ 重新拉取仓库</el-button>
   <el-button v-if="tabName === 'prompts'" size="small" @click="showPreview">查看拼装结果</el-button>
   <template v-if="tabName === 'groups'">
@@ -1038,8 +1056,23 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       <span v-else-if="row.work" class="muted fs12">沿用 CLI 自身设置</span><span v-else>—</span>
     </template></el-table-column>
     <el-table-column label="状态" width="90"><template #default="{row}"><el-tag disable-transitions size="small" :type="row.status === 'ok' ? 'success' : row.status === 'warn' ? 'warning' : 'danger'">{{ row.status === 'ok' ? '正常' : CLI_STATUS[row.status] }}</el-tag></template></el-table-column>
-    <el-table-column label="" width="80"><template #default="{row}"><el-button size="small" text @click="probe(row.name)">探测</el-button></template></el-table-column>
+    <el-table-column label="" width="130"><template #default="{row}"><el-button size="small" text @click="probe(row.name)">探测</el-button><el-button v-if="!['ok','warn'].includes(row.status) && !repairOpen(row.name)" size="small" text @click="askRepair(row.name)">诊断</el-button></template></el-table-column>
   </el-table></div>
+  <el-drawer v-model="repairDrawer" direction="rtl" size="min(640px, 100%)" append-to-body title="修复记录">
+    <p class="desc">探测失败后先复测，偶发故障到此为止；固定配方能修的直接修；其余由 claude 只读诊断，给出原因和修复命令，私聊你确认（回「同意」或「拒绝」）或在这里点同意后才执行。同一故障修复失败或被拒绝后 24 小时内不再自动诊断，可以在 CLI 列表里点「诊断」手动再来一次。<el-button size="small" text @click="loadRepairs">↻ 刷新</el-button></p>
+    <div v-if="!repairs.length" class="muted">还没有修复记录</div>
+    <div v-for="row in repairs" :key="row.id" class="repair-item">
+      <div class="repair-head"><b>{{ row.id }}</b><span>{{ row.name }}</span><span class="muted fs12">{{ fmtTime(row.at) }} · {{ row.how }}</span>
+        <el-tag disable-transitions size="small" :type="REPAIR_STATE[row.state][1]">{{ REPAIR_STATE[row.state][0] }}{{ row.via ? "（" + row.via + "）" : "" }}</el-tag></div>
+      <div><b>故障</b>　{{ row.fault }}</div>
+      <div v-if="row.cause"><b>原因</b>　{{ row.cause }}</div>
+      <div v-if="row.commands.length"><b>命令</b><pre class="prompt-default">{{ row.commands.join("\\n") }}</pre></div>
+      <div v-if="row.risk"><b>风险</b>　{{ row.risk }}</div>
+      <div v-if="row.after"><b>执行后</b>　{{ row.after }}</div>
+      <details v-if="row.log"><summary>执行记录</summary><pre class="prompt-default">{{ row.log }}</pre></details>
+      <div v-if="row.state === 'pending'"><el-button size="small" type="primary" @click="decideRepair(row, true)">同意执行</el-button><el-button size="small" @click="decideRepair(row, false)">拒绝</el-button></div>
+    </div>
+  </el-drawer>
 </template>
 
 <template v-else-if="tabName === 'messages'">
@@ -1092,7 +1125,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     :title="noteDrawer ? '群说明 · ' + ((noteDrawer.row && noteDrawer.row.name) || noteDrawer.chat) : ''">
     <template v-if="noteDrawer">
       <p class="desc">一两句话写清这是什么群、通常问什么。router 研判时会看到，只作参考，不是指令；不要写密钥或私人材料。</p>
-      <el-input v-model="noteDrawer.note" type="textarea" :rows="5" maxlength="300" show-word-limit placeholder="如：重庆银行消保项目群，问题多与消保平台有关" aria-label="群说明"/>
+      <el-input v-model="noteDrawer.note" type="textarea" :rows="5" maxlength="300" show-word-limit placeholder="如：消保项目群，问题多与消保平台有关" aria-label="群说明"/>
       <div class="row drawer-actions"><el-button type="primary" size="small" :loading="savingGroup === noteDrawer.chat" @click="saveNote">保存</el-button><el-button size="small" @click="closeNote">取消</el-button></div>
       <h3 class="drawer-sub">这个群最近的工单</h3>
       <div v-if="!noteDrawer.row || !noteDrawer.row.recent.length" class="muted">还没有工单</div>
@@ -1299,6 +1332,9 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         try {
           const [summary, queue] = await Promise.all([api("home"), api("queue")]);
           if (mine !== seq) return;
+          // 服务更新了页面脚本：开着的标签页自己刷新一次，否则旧脚本不认识新的卡片类型（会显示成空白卡片）
+          if (summary.build && window.__pbBuild && summary.build !== window.__pbBuild) { location.reload(); return; }
+          window.__pbBuild = window.__pbBuild || summary.build;
           home.value = { ...summary, queue };
           updatedAt.value = Date.now() / 1000;
           loadError.value = "";

@@ -4,6 +4,13 @@
 用法：
   pb ack --trigger <trigger_id> --text "<一句确认>"
   pb report <progress|ready|blocked|failed|dropped> --summary "…" [--question "…"] [--reply-to <id>] [--pr <链接>]
+            [--owner-todo "<要林晓决定的那件事>" [--options "<选项一>|<选项二>"]]
+                                                              （程序会私聊她并列进后台待处理，她二选一；给了选项时她的选择会送回给你）
+  pb gap --kind <send_file|no_access|no_repo|need_decision|tool_missing|other> --text "<一句话：做不到什么、为什么>"
+                                                              （有事做不到时记一笔，供每周复盘决定补什么能力）
+  pb effect --kind <ssh|drive_upload|permission_change|local_service|write_outside|other> --text "<一句话：动了什么>"
+                                                              （在工单工作目录之外留下痕迹时记一笔）
+  pb file <工作目录里的文件路径>                              （传到云文档并把链接发到原话题；被拦下时程序会自己去问林晓，不要重试）
   pb handback --trigger <trigger_id> --reason "…"
   pb answer [--trigger <trigger_id>] --text "<已生成的完整正文前缀>"  （边生成边推送，重试不会重复）
   pb step [--trigger <trigger_id>] --text "<一句话，≤120 字>"         （飞书工单：在回复卡片上显示一个步骤）
@@ -37,7 +44,7 @@ BLOCKING = [(r"(^|[;&|\s])sleep\s", "sleep 等待"), (r"while\s+(true|:)", "死�
 KEYS = {"--purpose": "purpose", "--ticket": "ticket_id", "--human-action": "human_action", "--action": "action",
         "--trigger": "trigger_id", "--text": "text", "--summary": "summary", "--question": "question",
         "--reply-to": "reply_to", "--pr": "pr", "--reason": "reason", "--thread": "thread",
-        "--note": "note", "--gitee": "gitee", "--ask": "ask"}
+        "--note": "note", "--gitee": "gitee", "--ask": "ask", "--owner-todo": "owner_todo", "--kind": "kind", "--options": "owner_options"}
 
 
 def post(path: str, body: dict, timeout: float = 10) -> tuple[int, dict]:
@@ -149,6 +156,11 @@ def main(argv: list[str]) -> int:
             body["trigger_id"] = rest[i + 1] if i + 1 < len(rest) else ""
             rest = rest[:i] + rest[i + 2:]
         body["who"], rest = rest, []
+    elif cmd == "file":  # pb file <路径> ：把本工单产出的文件直接发回原话题
+        if not rest or rest[0].startswith("--"):
+            print("用法：pb file <工作目录里的文件路径>", file=sys.stderr)
+            return 2
+        body["path"], rest = rest[0], rest[1:]
     elif cmd == "repos":
         if not rest:
             print("用法：pb repos <关键词…>", file=sys.stderr)
@@ -163,7 +175,7 @@ def main(argv: list[str]) -> int:
         i += 2
     try:
         # repos 在冷缓存时服务端要翻约 8 页 gcode 再扫本地克隆，给足 120 秒
-        code, data = post(f"/pb/{cmd}", body, timeout=120 if cmd == "repos" else 10)
+        code, data = post(f"/pb/{cmd}", body, timeout=120 if cmd in ("repos", "file") else 10)
     except OSError as e:
         print(f"连不上 person-bot：{e}", file=sys.stderr)
         return 1

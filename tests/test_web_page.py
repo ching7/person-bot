@@ -20,7 +20,7 @@ def test_page_has_all_routes_and_vendor():
     navigation = js.split("const PAGES =", 1)[1].split(";", 1)[0]
     assert '["queue",' not in navigation
     for action in ("config", "rollback", "directories", "check-dirs", "pause", "stop", "retry", "end", "requeue",
-                   "dismiss", "outbox-retry", "outbox-drop", "probe", "choose-repo", "repos/refresh", "close-session"):
+                   "dismiss", "outbox-retry", "outbox-drop", "probe", "repair", "repair-decide", "choose-repo", "repos/refresh", "close-session"):
         assert f'"{action}"' in js or f"'{action}'" in js, action
 
 

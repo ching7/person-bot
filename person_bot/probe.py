@@ -22,7 +22,7 @@ from .store import Store
 
 TIMEOUT_S = 10
 INTERVAL_S = 1800    # 定时探测间隔：每次真跑回合会花一点模型额度
-WORK_TIMEOUT_S = 120
+WORK_TIMEOUT_S = 300   # dsh-TUI 冷启动加模型回话实测会超过 2 分钟
 POLL_S = 2           # TUI 回合探测看画面的间隔
 FRESH_S = 2 * INTERVAL_S   # 自动选 CLI 只信这段时间内的探测结果
 PROBE_MODELS = {"claude": "haiku"}   # 探测用的便宜模型；没列出的沿用 CLI 默认模型（后台可改）
@@ -66,10 +66,13 @@ PROBES: dict[str, dict] = {
     "claude": {"use": "router 与 worker", "bin": "~/.local/bin/claude", "version": ["--version"],
                "identity": ["auth", "status"], "parse": _claude,
                # 临时对话：不落会话记录，免得每半小时在 ~/.claude 里多一条
-               "work": ["-p", "{prompt}", "--max-turns", "1", "--no-session-persistence"], "model_flag": "--model"},
+               # 思考强度压到最低：探测只看连通，不看答得好不好
+               "work": ["-p", "{prompt}", "--max-turns", "1", "--no-session-persistence", "--effort", "low"],
+               "model_flag": "--model"},
     "codex": {"use": "worker", "bin": "~/.local/bin/codex", "version": ["--version"],
               "identity": ["login", "status"], "parse": lambda out: (True, out.strip()[:80]),
-              "work": ["exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "{prompt}"], "model_flag": "-m"},
+              "work": ["exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
+                       "-c", 'model_reasoning_effort="low"', "{prompt}"], "model_flag": "-m"},
     "dsh": {"use": "worker（dsh-TUI）", "bin": "/opt/homebrew/bin/dst", "version": ["--version"], "work": "tmux"},
     "tmux": {"use": "worker 会话", "bin": "/opt/homebrew/bin/tmux", "version": ["-V"], "identity": ["ls"],
              "parse": _tmux, "identity_rc_ok": True},

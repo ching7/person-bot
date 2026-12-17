@@ -14,6 +14,7 @@
 #   router    attach 进 router 会话（Ctrl-b d 退出）
 #   accept    调试接单（服务需在运行）：bin/person-bot accept --thread <话题键> --worker coding [--directory <目录>] [--title 标题]
 #             CLI 按后台「CLI 与模型」里该 worker 类型的配置
+#   review    读事件日志出复盘：bin/person-bot review [--since 7d]（工单量、本人待办响应、能力缺口、本人下场比例等）
 #   help      显示本说明
 #
 # 后台页面：服务运行时浏览器打开 http://127.0.0.1:<端口>/ （只监听本机）
@@ -41,6 +42,9 @@ usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0
 
 CMD="${1:-help}"
 shift || true
+if [[ "${CMD}" == review ]]; then  # 读事件日志出复盘，不需要服务在运行
+  cd "${ROOT}" && exec "${PY}" -m person_bot review "$@"
+fi
 if [[ "${CMD}" == accept ]]; then
   cd "${ROOT}" && exec "${PY}" -m person_bot accept --port "${PORT}" "$@"
 fi

@@ -1,6 +1,8 @@
 """收件：去重、扇出、私聊接续、恢复、入研判队列（spec §5、§7.4、§7.4.1）。"""
 from __future__ import annotations
 
+import re
+
 from typing import Any
 from dataclasses import replace
 
@@ -49,11 +51,17 @@ def chosen_text(choice: dict) -> str:
     return f"已选 {choice.get('repo') or choice.get('directory')}，开始处理"
 
 
+# 本人对待办的口头答复：第一项（做 / 放行）和第二项（不做 / 不发）
+OWNER_YES = re.compile(r"(?:1|①|一|确认|同意|可以|放行|发吧?|好的?|行|是|ok|okay|yes|已处理|处理了|已完成|done)", re.I)
+OWNER_NO = re.compile(r"(?:2|②|二|不|否|不发|不行|不同意|不可以|拒绝|不处理|不用|算了|no)", re.I)
+
+
 class Intake:
-    def __init__(self, store: Store, configs: ConfigStore, tickets: Any):
+    def __init__(self, store: Store, configs: ConfigStore, tickets: Any, repairs: Any = None):
         self.store = store
         self.configs = configs
         self.tickets = tickets
+        self.repairs = repairs   # CLI 修复确认：本人私聊回「同意 / 拒绝」
 
     def receive(self, trigger: Trigger, now: float) -> str:
         config = self.configs.current()
@@ -78,6 +86,12 @@ class Intake:
         chosen = self._repo_choice(tx, trigger, config, now)
         if chosen is not None:
             return chosen
+        decided = self.repairs.dm_reply(tx, trigger, config, now) if self.repairs else None
+        if decided is not None:
+            return decided
+        done = self._owner_todo_reply(tx, trigger, config, now)
+        if done is not None:
+            return done
         person_allowed = trigger.actor_kind == ActorKind.person and config.is_whitelisted(trigger.actor)
 
         # 1. 订阅扇出：任何消息都作为上下文送达活工单；白名单的人的消息由工单拥有
@@ -200,6 +214,42 @@ class Intake:
         tx.kv_set(rk, None)
         self._tell_owner(tx, tid, trigger, chosen_text(choice), now)
         return "repo-choice", "私聊选仓库", [tid]
+
+    def _owner_todo_reply(self, tx: Tx, trigger: Trigger, config, now: float) -> tuple[str, str, list[str]] | None:
+        """林晓私聊回「1 / 2」、选项原文，或「确认 / 同意 / 放行」「不发 / 拒绝」这类话：对本人待办二选一。
+        可带工单号（「1 T-0045」），不带时处理最近的一条。没有待办、或说的不是这类话时照常处理这条消息。"""
+        if trigger.chat_type != "p2p" or trigger.actor != config.owner_open_id:
+            return None
+        finish = getattr(self.tickets, "finish_owner_todo", None)
+        pending = self.tickets.open_owner_todos(tx) if finish else []
+        if not pending:
+            return None
+        text = (trigger.text or "").strip()
+        m = re.search(r"(?:T-?|#)(\d{1,6})", text, re.I)
+        label = f"T-{int(m.group(1)):04d}" if m else None
+        said = re.sub(r"\s+", "", (text[:m.start()] + text[m.end():]) if m else text).strip("。.!！，,")
+        target = next((x for x in reversed(pending) if label is None or x["short"] == label), None)
+        if target is None:
+            choice = 0 if OWNER_YES.fullmatch(said) else 1 if OWNER_NO.fullmatch(said) else None
+            if choice is None:
+                return None
+            reply = f"没有找到 {label} 的待办。还没处理的：" + "、".join(sorted({x["short"] for x in pending}))
+            hit = []
+        else:
+            options = self.tickets.todo_options(target)
+            choice = (0 if said == options[0] or OWNER_YES.fullmatch(said)
+                      else 1 if said == options[1] or OWNER_NO.fullmatch(said) else None)
+            if choice is None:
+                return None
+            hit = finish(tx, now, "dm", todo_id=target["id"], choice=choice)
+            rest = [x["short"] for x in pending if x["id"] != target["id"]]
+            reply = f"{target['short']} 已按「{options[choice]}」处理。"
+            if rest:
+                reply += f"还有 {len(rest)} 条待处理：" + "、".join(rest)
+        self.tickets.outbox.queue(tx, key=key("notice", "owner-todo", trigger.id), ticket_id=None, worker=None,
+                                  channel=f"user:{trigger.actor}", purpose="notice", text=reply, reply_to=None,
+                                  now=now, limit=max(len(reply), 100))
+        return "owner-todo", "私聊处理本人待办", [x["ticket_id"] for x in hit]
 
     def _tell_owner(self, tx: Tx, ticket_id: str, trigger: Trigger, text: str, now: float) -> None:
         self.tickets.outbox.queue(tx, key=key("notice", "repo-choice", trigger.id), ticket_id=ticket_id, worker=None,

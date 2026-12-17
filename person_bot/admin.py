@@ -23,6 +23,7 @@ from .model import AssignmentState, Input, TicketState, WorkerKind
 from .router.cards import policy_card
 from .router.session import router_prompt
 from .store import Store, set_paused
+from .repair import AlreadyDecided
 from .tickets import AlreadyResolved
 
 log = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ class Admin:
     def __init__(self, store: Store, evals, tickets, clock: Callable[[], float] = time.time, configs=None,
                  shadow=None, *, outbox=None, relay=None, views=None, router_commands=None,
                  probe: Callable[[str | None], list] | None = None, tmux=None, feishu_api=None, gitee_api=None,
-                 reconcile: Callable[[float], dict] | None = None, playground=None):
+                 reconcile: Callable[[float], dict] | None = None, playground=None, repairs=None):
         self.store, self.evals, self.tickets, self.clock = store, evals, tickets, clock
         self.configs = configs or evals.configs
         self.shadow = shadow
@@ -50,6 +51,7 @@ class Admin:
         self.tmux = tmux
         self.feishu_api, self.gitee_api = feishu_api, gitee_api
         self.playground = playground
+        self.repairs = repairs
         self.reconcile = reconcile  # 机器人所在群的对账（后台「立即对账」）
         self._people_at = None
         self._people_lock = threading.Lock()
@@ -301,6 +303,8 @@ class Admin:
             return self.playground.share_status(q.get("session"), q.get("key"))
         if name == "playground/groups":
             return self.playground.groups()
+        if name == "repairs":  # 配置页「CLI 与模型」的修复记录
+            return 200, {"repairs": self.repairs.history() if self.repairs else []}
         if name == "people":
             return self._find_people(q)
         if name == "person":
@@ -438,6 +442,11 @@ class Admin:
                         cur = Effect.from_json(e)
                         self.outbox.effects._put(tx, dataclasses.replace(cur, due=now, attempts=0, error=None))
                 return 200, {"ok": True}
+            if name == "owner-todo-done":
+                with self.store.tx() as tx:
+                    hit = self.tickets.finish_owner_todo(tx, now, "web", todo_id=body["todo_id"],
+                                                         choice=1 if body.get("choice") else 0)
+                return (200, {"ok": True}) if hit else (404, {"error": "这条待办已经处理过了"})
             if name == "outbox-drop":
                 self.outbox.gone(body["key"], "后台手动丢弃", now)
                 return 200, {"ok": True}
@@ -445,6 +454,21 @@ class Admin:
                 if self.probe is None:
                     return 404, {"error": "未接入 CLI 探测"}
                 return 200, {"clis": self.probe(body.get("name"))}
+            if name in ("repair", "repair-decide") and self.repairs is None:
+                return 404, {"error": "未接入 CLI 修复"}
+            if name == "repair":  # 手动要求诊断一个探测失败的 CLI（不受冷却限制），修复线程下一轮处理
+                try:
+                    self.repairs.request(body["name"])
+                except ValueError as e:
+                    return 400, {"error": str(e)}
+                return 200, {"ok": True}
+            if name == "repair-decide":  # 与本人私聊回复先到者生效，后到的 409
+                try:
+                    with self.store.tx() as tx:
+                        self.repairs.decide(tx, body["id"], bool(body["approve"]), "后台", now)
+                except AlreadyDecided as e:
+                    return 409, {"error": f"已处理（{e}）"}
+                return 200, {"ok": True}
         except KeyError as e:
             return 400, {"error": f"缺少或找不到：{e}"}
         return 404, {"error": f"未知操作 {name}"}

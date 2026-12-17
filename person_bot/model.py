@@ -161,6 +161,8 @@ class Report(Json):
     question: str | None = None
     reply_to: str | None = None
     pr: str | None = None
+    owner_todo: str | None = None     # 只有本人能做的事：程序会私聊本人并列进后台「待处理」
+    owner_options: str | None = None  # 给本人的两个选项，"A|B"；她选的那个会送回工单
 
 
 @dataclasses.dataclass(frozen=True)

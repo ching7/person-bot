@@ -279,9 +279,17 @@ class Evals:
         else:
             row["evaluating"] = None
 
-    @staticmethod
-    def _record(tx: Tx, eval_id: str, thread: str, trigger_ids: tuple[str, ...], kind: DecisionKind, reason: str,
-                now: float, ticket_id: str | None, category: str | None, router_seconds: float | None) -> None:
+    def _record(self, tx: Tx, eval_id: str, thread: str, trigger_ids: tuple[str, ...], kind: DecisionKind,
+                reason: str, now: float, ticket_id: str | None, category: str | None,
+                router_seconds: float | None) -> None:
         d = Decision(key("decision", eval_id, *trigger_ids, kind.value, repr(now)), eval_id, thread, trigger_ids,
                      kind, reason, now, ticket_id, category, router_seconds)
         tx.put("decision", d.id, d.to_json(), at=now)
+        events = getattr(self.tickets, "events", None)
+        if events is not None:  # 路由决定：工单号此时可能还没有，用群名和决定类型串联
+            chat_id = thread.split(":", 1)[0]
+            name = "后台" if chat_id == "web" else (tx.kv_get("feishu-chat-names") or {}).get(chat_id) or chat_id
+            seq = (tx.get("ticket", ticket_id) or {}).get("seq") if ticket_id else None
+            events.log("route", now, ticket=f"T-{seq:04d}" if seq else None, chat=name, actor="router",
+                       kind=kind.value, category=category, messages=len(trigger_ids),
+                       router_s=round(router_seconds, 1) if router_seconds is not None else None)

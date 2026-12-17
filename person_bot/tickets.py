@@ -6,11 +6,13 @@ from datetime import datetime
 
 import dataclasses
 import logging
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .config import Config, ConfigStore
+from .events import Events
 from .ids import key, short
 from .intake import empty_thread, queue_on_thread
 from .model import (ActorKind, Addressed, Assignment, Attention, Input, Mandate, Report, ReportState, Stage, Strength, Ticket, TicketState, Trigger,
@@ -43,6 +45,10 @@ def needs_router(report: Report) -> bool:
             or bool(report.question) or bool(report.reply_to))
 
 
+OWNER_TODO_LIMIT = 200
+OWNER_TODO_DEFAULT_OPTIONS = ("已处理", "不处理")
+OWNER_TODO_OPTION_LIMIT = 20
+OWNER_TODO_KEEP = 200  # kv 里保留的条数（含已处理的），供复盘
 HANDOFF_LIMIT = 1000
 REPO_QUESTION_LIMIT = 200
 MAX_CANDIDATES = 5
@@ -60,7 +66,8 @@ def format_group_context(rounds: list[dict]) -> str:
 
 class Tickets:
     def __init__(self, store: Store, configs: ConfigStore, effects: Any, outbox: Any, relay: Any = None,
-                 repos: Any = None, cards: Any = None):
+                 repos: Any = None, cards: Any = None, events: Events | None = None):
+        self.events = events or Events(None)  # 业务事件日志，未接入时不写
         self.store = store
         self.configs = configs
         self.effects = effects
@@ -68,6 +75,27 @@ class Tickets:
         self.relay = relay  # 有 router 时：worker 报告、后续消息通知送进 router
         self.repos = repos  # RepoCatalog：找仓库的本地克隆
         self.cards = cards  # 问答、群总结的回复卡片（流式卡片设计 §4）
+
+    # ---- 事件日志 ----
+    def role(self, actor: str | None) -> str:
+        config = self.configs.current()
+        if actor and actor == config.owner_open_id:
+            return "owner"
+        return "whitelist" if actor and config.is_whitelisted(actor) else "other"
+
+    @staticmethod
+    def chat_name(tx: Tx, t: Ticket) -> str | None:
+        """工单所在的群名（私聊记「私聊」，后台演练记「后台」）；查不到名字时给 chat_id。"""
+        if t.channels and t.channels[0].startswith("web:"):
+            return "后台"
+        trigger = tx.get("trigger", t.mandate.trigger_id) or {}
+        if trigger.get("chat_type") == "p2p":
+            return "私聊"
+        chat_id = trigger.get("chat_id")
+        return (tx.kv_get("feishu-chat-names") or {}).get(chat_id) or chat_id
+
+    def event(self, tx: Tx, t: Ticket, event: str, now: float, actor: str = "system", **data) -> None:
+        self.events.log(event, now, ticket=short(t.id, t.seq), chat=self.chat_name(tx, t), actor=actor, **data)
 
     # ---- 读写 ----
     @staticmethod
@@ -111,6 +139,8 @@ class Tickets:
         for thread in trigger.threads:
             self.subscribe(tx, tid, thread)
         self.effects.enqueue(tx, "launch", tid, {"ticket_id": tid}, now)
+        self.event(tx, t, "ticket_open", now, self.role(trigger.actor), worker=worker.value, cli=item["cli"],
+                   category=t.category or None, addressed=trigger.addressed.value if trigger.addressed else None)
         return self.load(tx, tid)
 
     @staticmethod
@@ -305,6 +335,7 @@ class Tickets:
             return
         t = replace(t, inputs=t.inputs + (Input(iid, "trigger", trigger.id, None, now, owned=owned),))
         self.save(tx, t)
+        self._log_person_input(tx, t, trigger, now)
         if owned:  # 白名单的人在工单话题里回了话：不再等回答（worker 觉得没答到会再问）
             self._answered(tx, t, "已收到回复，继续处理", now)
         if owned and notify and self.relay is not None:  # 告诉 router：这条后续消息已直接交给 worker
@@ -312,6 +343,18 @@ class Tickets:
             self.relay.enqueue(tx, f"fu-{trigger.id}", follow_up_card(t, trigger), "follow_up", {"ticket_id": t.id}, now)
         if owned or not self._waits_for_person(t):
             self.effects.enqueue(tx, "delivery", iid, {"ticket_id": ticket_id, "input_id": iid}, now)
+
+    def _log_person_input(self, tx: Tx, t: Ticket, trigger: Trigger, now: float) -> None:
+        """有人在工单话题里发话：本人下场记 owner_step_in，请求人在结果之后再发话记 followup。"""
+        if trigger.actor_kind != ActorKind.person:
+            return
+        results = [r.at for r in t.reports if r.state in (ReportState.ready, ReportState.blocked, ReportState.failed)]
+        since = round(now - max(results)) if results else None
+        role = self.role(trigger.actor)
+        if role == "owner" and trigger.actor != t.mandate.actor:
+            self.event(tx, t, "owner_step_in", now, role, since_result_s=since)
+        elif trigger.actor == t.mandate.actor and since is not None:
+            self.event(tx, t, "followup", now, role, since_result_s=since)
 
     def _answered(self, tx: Tx, t: Ticket, step: str, now: float) -> Ticket:
         """待问的问题有人答了（飞书话题里回复，或后台填写）：清掉等待，卡片回到处理中。等选仓库另有入口，不走这里。"""
@@ -351,6 +394,13 @@ class Tickets:
     def report(self, ticket_id: str, report: Report, now: float) -> None:
         if report.state == ReportState.ready and report.question:
             raise ValueError("ready 报告不能同时提问")
+        todo = (report.owner_todo or "").strip()
+        if len(todo) > OWNER_TODO_LIMIT:
+            raise ValueError(f"--owner-todo 最多 {OWNER_TODO_LIMIT} 字，写清要本人做的那一件事即可")
+        options = self.parse_options(report.owner_options) if todo else None
+        if not todo and report.state != ReportState.waiting and self.owner_hint(report.summary):
+            raise ValueError("结果里写了要林晓本人做的事，但没有带 --owner-todo。只有本人能做的事必须用 "
+                             "`--owner-todo \"<要她做什么>\"` 单独报，程序才会提醒她；能自己做的就自己做完再报。")
         with self.store.tx() as tx:
             t = self.load(tx, ticket_id)
             attention = t.attention
@@ -366,6 +416,12 @@ class Tickets:
             t = replace(t, reports=t.reports + (report,), attention=attention,
                         prs=t.prs + ((new_pr,) if new_pr else ()))
             self.save(tx, t)
+            if todo:
+                self.add_owner_todo(tx, t, todo, now, options=options)
+            if report.state != ReportState.waiting:  # waiting 是回合结束的内部记录，由 turn 事件体现
+                self.event(tx, t, "report", now, "worker", state=report.state.value, chars=len(report.summary),
+                           question=bool(report.question) or None, pr=bool(report.pr) or None,
+                           owner_todo=bool(todo) or None)
             if new_pr:
                 self._bind_pr(tx, t.id, new_pr, now)
                 t = self.load(tx, ticket_id)
@@ -379,6 +435,141 @@ class Tickets:
                 self.end(tx, ticket_id, self.prs_done(tx, t), now)
             elif report.state == ReportState.dropped:
                 self.end(tx, ticket_id, "dropped", now)
+
+    # ---- 需本人处理的事（pb report --owner-todo）----
+    @staticmethod
+    def parse_options(raw: str | None) -> tuple[str, str] | None:
+        """--options "同意|不同意"：正好两个、每个不超过 20 字。不给就用默认的「已处理 / 不处理」。"""
+        if not (raw or "").strip():
+            return None
+        parts = [x.strip() for x in raw.split("|")]
+        if len(parts) != 2 or not all(parts) or any(len(x) > OWNER_TODO_OPTION_LIMIT for x in parts):
+            raise ValueError(f"--options 要正好两个选项，用 | 分开，每个不超过 {OWNER_TODO_OPTION_LIMIT} 字，如 \"同意执行|先不做\"")
+        return parts[0], parts[1]
+
+    def owner_hint(self, text: str) -> bool:
+        """结果正文里是不是把事情交给了本人（「林晓：…」「需要/请/由林晓…」）。"""
+        config = self.configs.current()
+        name = next((p.name for p in config.whitelist if p.open_id == config.owner_open_id), "") or "林晓"
+        name = re.escape(name.split(" ")[0])
+        return bool(re.search(rf"{name}\s*[：:]|(?:需要|请|由|等|找){name}", text or ""))
+
+    @staticmethod
+    def requester_name(tx: Tx, t: Ticket) -> str:
+        name = (tx.kv_get("feishu-user-names") or {}).get(t.mandate.actor) or ""
+        return name.split(" ")[0] or "对方"
+
+    @staticmethod
+    def todo_options(todo: dict) -> list[str]:
+        """每条待办两个选项，本人选一个就算处理完。旧记录没有选项时用默认的。"""
+        return list(todo.get("options") or OWNER_TODO_DEFAULT_OPTIONS)
+
+    def add_owner_todo(self, tx: Tx, t: Ticket, text: str, now: float, options: tuple[str, str] | None = None,
+                       action: dict | None = None) -> dict:
+        """记一条本人待办：私聊本人（后台演练的工单只进后台），列进后台「待处理」，直到本人选了其中一个选项。
+        工单照常结束，待办独立存在：对方的结果不被这件事卡住，本人的事也不会随工单结束而消失。
+        action 是本人选第一项后由程序直接执行的动作（目前只有放行文件）；没有 action 而 worker 给了选项时，
+        本人的选择会作为她的话送回这张工单。同一张工单的同一件事（同一文件或同一句话）只记一条。"""
+        todos = tx.kv_get("owner-todos") or []
+        same = next((x for x in todos if x["ticket_id"] == t.id and not x.get("done_at")
+                     and ((x.get("action") or {}).get("path") == action.get("path") if action
+                          else x["text"] == text)), None)
+        if same:
+            return same
+        label, chat = short(t.id, t.seq), self.chat_name(tx, t)
+        todo = {"id": key("owner-todo", t.id, text, repr(now)), "ticket_id": t.id, "short": label, "title": t.title,
+                "chat": chat, "text": text, "at": now, "done_at": None, "via": None,
+                "options": list(options) if options else None, "action": action, "choice": None}
+        tx.kv_set("owner-todos", (todos + [todo])[-OWNER_TODO_KEEP:])
+        web = bool(t.channels) and t.channels[0].startswith("web:")
+        if not web:
+            a, b = self.todo_options(todo)
+            dm = (f"工单 {label}「{t.title}」（{chat or '未知会话'}）需要你决定：\n{text}\n"
+                  f"回复 1：{a}\n回复 2：{b}\n也可以在后台「待处理」里点。")
+            self.outbox.queue(tx, key=key("owner-todo", todo["id"]), ticket_id=None, worker=None,
+                              channel=f"user:{self.configs.current().owner_open_id}", purpose="attention", text=dm,
+                              reply_to=None, now=now, limit=len(dm))
+        self.event(tx, t, "owner_todo", now, "worker", stage="created", chars=len(text), dm=not web,
+                   action=(action or {}).get("type"))
+        return todo
+
+    @staticmethod
+    def open_owner_todos(tx: Tx) -> list[dict]:
+        return [x for x in tx.kv_get("owner-todos") or [] if not x.get("done_at")]
+
+    def finish_owner_todo(self, tx: Tx, now: float, via: str, todo_id: str | None = None,
+                          label: str | None = None, choice: int = 0) -> list[dict]:
+        """本人选了第 choice 项（0 或 1）：按待办 id（后台）或工单号（私聊）找；都不给时取最近的一条未处理的。
+        返回本次处理掉的。选项带来的后续动作在这里触发。"""
+        todos = tx.kv_get("owner-todos") or []
+        pending = [x for x in todos if not x.get("done_at")]
+        if todo_id:
+            hit = [x for x in pending if x["id"] == todo_id]
+        elif label:
+            hit = [x for x in pending if x["short"] == label][-1:]
+        else:
+            hit = pending[-1:]
+        for x in hit:
+            x.update(done_at=now, via=via, choice=choice)
+            self.events.log("owner_todo", now, ticket=x["short"], chat=x.get("chat"), actor="owner", stage="done",
+                            via=via, choice=choice + 1, took_s=round(now - x["at"]))
+        if hit:
+            tx.kv_set("owner-todos", todos)
+        for x in hit:
+            self._after_owner_choice(tx, x, choice, now)
+        return hit
+
+    def _after_owner_choice(self, tx: Tx, todo: dict, choice: int, now: float) -> None:
+        action, picked = todo.get("action") or {}, self.todo_options(todo)[choice]
+        try:
+            t = self.load(tx, todo["ticket_id"])
+        except KeyError:
+            return
+        if action.get("type") == "file":
+            if choice == 0:  # 放行：交给 FileDelivery.run_once 上传并发链接（不在事务里做网络请求）
+                tx.kv_set("file-releases", (tx.kv_get("file-releases") or [])
+                          + [{"ticket_id": t.id, "path": action["path"], "todo_id": todo["id"], "at": now}])
+            elif t.channels and not t.channels[0].startswith("web:"):
+                text = f"文件 {action.get('name') or ''} 林晓确认不发。"
+                self.outbox.queue(tx, key=key("file-declined", todo["id"]), ticket_id=None, worker=None,
+                                  channel=t.channels[0], purpose="notice", text=text, reply_to=None, now=now,
+                                  limit=len(text))
+            if choice != 0:  # 不发：这件事到此为止（放行的等文件真发出去后再收尾，见 FileDelivery.run_once）
+                self.settle_after_owner(tx, t.id, now)
+        elif todo.get("options"):  # worker 给的选项：把本人的选择送回工单，由 worker 接着办
+            self._tell_worker(tx, t, f"林晓对「{todo['text']}」的决定：{picked}", now)
+        else:  # 默认选项（已处理 / 不处理）：本人自己办完了，工单不用再等
+            self.settle_after_owner(tx, t.id, now)
+
+    def settle_after_owner(self, tx: Tx, ticket_id: str, now: float) -> bool:
+        """本人的决定已经执行完：工单如果正停在「受阻 / 失败」等人，且没有别的本人待办，就按完成结束。
+        worker 还在干活、或已经有人在话题里接着说话的，不动它。"""
+        try:
+            t = self.load(tx, ticket_id)
+        except KeyError:
+            return False
+        if t.state != TicketState.open or t.waiting or not self._waits_for_person(t):
+            return False
+        if any(x["ticket_id"] == ticket_id for x in self.open_owner_todos(tx)):
+            return False
+        a = t.assignments[-1] if t.assignments else None
+        if a is not None and a.in_turn:
+            return False
+        self.end(tx, ticket_id, "completed", now)
+        return True
+
+    def _tell_worker(self, tx: Tx, t: Ticket, text: str, now: float) -> None:
+        """把本人的话作为她的输入送给这张工单的 worker；工单已结束的先恢复（人工停止的不恢复）。"""
+        if t.stopped_by_person:
+            return
+        resumed = t.state == TicketState.ended
+        if resumed:
+            t = replace(t, state=TicketState.open, ended_at=None, end_reason=None)
+            self.save(tx, t)
+        self._add_input(tx, t, Input(key("input", t.id, "owner-choice", repr(now)), "note", None, text, now,
+                                     owned=True), now)
+        if resumed:
+            self.effects.enqueue(tx, "launch", t.id, {"ticket_id": t.id, "resume": True, "pool": "human"}, now)
 
     def _bind_pr(self, tx: Tx, ticket_id: str, url: str, now: float) -> None:
         """PR 绑定到工单：订阅 PR 话题，登记给 Gitee 轮询（spec §9）。链接解析不出就只记在 prs 里。"""
@@ -457,6 +648,10 @@ class Tickets:
                                  now)
         self.save(tx, replace(t, state=TicketState.ended, ended_at=now, end_reason=reason, attention=None,
                               waiting=None, inputs=inputs, assignments=assignments))
+        results = [r for r in t.reports if r.state != ReportState.waiting]
+        self.event(tx, t, "ticket_end", now, reason=reason, duration_s=round(now - t.created_at),
+                   turns=len(t.assignments), reports=len(results), worker=t.worker.value, cli=t.cli,
+                   by_person=t.stopped_by_person or None)
         if self.cards is not None and reason != "completed":  # completed 的结果稍后由 router 发到卡片上
             self.cards.close(tx, ticket_id=ticket_id, reason=reason, now=now)
         return [i.trigger_id for i in returned if self._release(tx, i.trigger_id)]

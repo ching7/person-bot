@@ -44,7 +44,10 @@ def last_assistant_text(transcript: str | None) -> str:
     return ""
 
 
-WORKER_CMDS = {"ack", "report", "handback", "unrelated", "read", "step", "answer", "workspace", "repos", "grant"}
+NOTE_KINDS = {"gap": ("send_file", "no_access", "no_repo", "need_decision", "tool_missing", "other"),
+              "effect": ("ssh", "drive_upload", "permission_change", "local_service", "write_outside", "other")}
+NOTE_LIMIT = 120
+WORKER_CMDS = {"ack", "report", "handback", "unrelated", "read", "step", "answer", "workspace", "repos", "grant", "file", "gap", "effect"}
 # router 只做路由：查仓库、选目录是技术判断，交给 worker（分工设计 2026-11-10）
 ROUTER_CMDS = {"route", "reply", "read", "tickets", "ticket", "requeue", "unsubscribe", "stop"}
 
@@ -56,6 +59,7 @@ class PbApi:
         self.router, self.is_router = router, is_router
         self.cards = cards  # pb step 写到回复卡片（流式卡片设计 §4.2）
         self.grant = None   # Admin.grant：林晓在工单里让 bot 加白名单（启动时接上）
+        self.files = None   # FileDelivery：worker 把产出的文件发回原话题（启动时接上）
 
     def _ticket(self, token: str) -> Ticket | None:
         if not token:
@@ -113,7 +117,7 @@ class PbApi:
                 return 400, {"error": err}
             try:
                 r = Report(ReportState(body["state"]), body.get("summary") or "", now, body.get("question"),
-                           body.get("reply_to"), body.get("pr"))
+                           body.get("reply_to"), body.get("pr"), body.get("owner_todo"), body.get("owner_options"))
                 self.tickets.report(t.id, r, now)
             except (ValueError, KeyError) as e:
                 return 400, {"error": str(e)}
@@ -131,6 +135,17 @@ class PbApi:
             return 200, self._read(t, body["id"])
         if cmd == "grant":
             return self._grant(t, body, now)
+        if cmd in ("gap", "effect"):  # 只进事件日志，供复盘；text 是 worker 自己写的一句话，不是消息正文
+            kind, text = str(body.get("kind") or "").strip(), str(body.get("text") or "").strip()
+            if kind not in NOTE_KINDS[cmd] or not text:
+                return 400, {"error": f"用法：pb {cmd} --kind <{'|'.join(NOTE_KINDS[cmd])}> --text \"<一句话>\""}
+            with self.store.tx() as tx:
+                self.tickets.event(tx, t, cmd, now, "worker", kind=kind, text=text[:NOTE_LIMIT])
+            return 200, {"ok": True}
+        if cmd == "file":
+            if self.files is None:
+                return 503, {"error": "文件交付未接入"}
+            return self.files.deliver(t, body, now)
         if cmd == "workspace":
             return self.tickets.request_workspace(t.id, body, now)
         if cmd == "repos":
@@ -290,6 +305,10 @@ class Hooks:
         a = t.assignments[-1]
         with self.store.tx() as tx:
             self.tickets.assignment_update(tx, t.id, turn_ended_at=now, **fields)
+            if hasattr(self.tickets, "event"):
+                took = round(now - a.turn_started_at) if a.turn_started_at else None
+                self.tickets.event(tx, t, "turn", now, "worker", duration_s=took, cli=a.cli, pool=a.pool,
+                                   recovery=a.recovery or None)
         reported = a.reported_at is not None and (a.turn_started_at is None or a.reported_at >= a.turn_started_at)
         if not reported:
             self.tickets.report(t.id, Report(ReportState.waiting, summary()[:SUMMARY_LIMIT], now), now)

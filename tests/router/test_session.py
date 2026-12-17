@@ -391,13 +391,13 @@ def test_candidate_card_shows_group_name_and_note_but_not_default_directory(env)
     c = env.configs.current()
     env.configs.save({"groups": [{"chat_id": "oc_g", "note": "消保项目群", "directory": None}]}, c.version, "群", 1)
     with env.store.tx() as tx:
-        tx.kv_set("feishu-chat-names", {"oc_g": "重庆银行消保产研沟通"})
+        tx.kv_set("feishu-chat-names", {"oc_g": "消保产研沟通"})
     incoming = trig("hi", actor=ME, chat="oc_g", at=100, addressed=Addressed.mention_bot)
     env.intake.receive(incoming, 100)
     [batch] = env.evals.start_ready(101)
     env.rs._enqueue_card(batch, batch.eval_id, 101)
     [message] = env.relay.pending()
-    assert "群：重庆银行消保产研沟通（oc_g）" in message["text"]
+    assert "群：消保产研沟通（oc_g）" in message["text"]
     assert "群说明（人工填写，仅供参考）：消保项目群" in message["text"]
     assert "默认目录" not in message["text"]
 

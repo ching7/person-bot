@@ -19,6 +19,8 @@ from typing import Callable
 from .admin import Admin
 from .config import ConfigStore
 from .evals import Evals
+from .events import Events
+from .files import Archive, FileDelivery
 from .executor.runner import Cloner, Executor
 from .executor.tmux import Tmux
 from .effects import Effects
@@ -48,6 +50,8 @@ from .store import Store
 from .tickets import Tickets
 from .views import Views
 from .probe import INTERVAL_S as PROBE_INTERVAL_S, probe_all
+from .repair import Repairs
+from . import review
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = Path(__file__).resolve().parent / "web"
@@ -81,14 +85,60 @@ def load_credentials() -> tuple[str, str] | None:
     return (app_id, secret) if app_id and secret else None
 
 
+NOISY_LOGGERS = ("Lark", "person_bot.feishu.poll", "person_bot.feishu.groups", "person_bot.feishu.live")
+NOISE_WINDOW_S = 600
+LOG_MAX_BYTES, LOG_BACKUPS = 10 * 1024 * 1024, 5
+
+
+class RateLimit(logging.Filter):
+    """飞书重连、轮询失败这类重复告警限频：同一类 10 分钟只写第一条，下一条写出时带上期间合并的条数。
+
+    同一类 = 同一个 logger、同一级别、抹掉数字和各种 ID 后相同的消息。ERROR 及以上只对 SDK（Lark）限频，
+    本项目自己的错误一律照写。放在 RedactQuery 之后，拿到的 record.msg 已是最终文本。
+    """
+
+    def __init__(self, window_s: float = NOISE_WINDOW_S, clock: Callable[[], float] = time.time):
+        super().__init__()
+        self.window_s, self.clock = window_s, clock
+        self.seen: dict[tuple, list] = {}  # 类别 → [窗口起点, 被合并的条数]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not record.name.startswith(NOISY_LOGGERS):
+            return True
+        if record.levelno >= logging.ERROR and not record.name.startswith("Lark"):
+            return True
+        text = record.getMessage()
+        shape = re.sub(r"\d+", "N", re.sub(r"\b(?:o[cu]|om)_?[0-9a-zA-Z_]{8,}|[0-9a-f]{16,}", "<id>", text))[:120]
+        k, now = (record.name, record.levelno, shape), self.clock()
+        slot = self.seen.get(k)
+        if slot is not None and now - slot[0] < self.window_s:
+            slot[1] += 1
+            return False
+        if slot is not None and slot[1]:
+            record.msg = f"{text}（此前 {int(self.window_s // 60)} 分钟内同类 {slot[1]} 条已合并）"
+            record.args = None
+        self.seen[k] = [now, 0]
+        if len(self.seen) > 500:  # 防止类别无限增长
+            for old in [x for x, v in self.seen.items() if now - v[0] >= self.window_s]:
+                del self.seen[old]
+        return True
+
+
 def configure_logging(state: Path) -> None:
-    """日志写 state/person-bot.log。所有处理器（含 SDK 自带的终端处理器）都抹掉 URL 查询串里的凭证。"""
-    logging.basicConfig(filename=state / "person-bot.log", level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    """日志写 state/person-bot.log，按大小滚动。所有处理器（含 SDK 自带的终端处理器）都抹掉 URL 查询串里的凭证，
+    并对重复的网络告警限频。业务过程另见 state/events/（events.py）。"""
+    from logging.handlers import RotatingFileHandler
+    if not logging.getLogger().handlers:  # 与 basicConfig 一致：根日志器已有处理器时不再加，也不白开文件
+        handler = RotatingFileHandler(state / "person-bot.log", maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS,
+                                      encoding="utf-8", delay=True)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        logging.basicConfig(level=logging.INFO, handlers=[handler])
     for name in ("", "Lark"):
         for h in logging.getLogger(name).handlers:
             if not any(isinstance(f, RedactQuery) for f in h.filters):
                 h.addFilter(RedactQuery())
+            if not any(isinstance(f, RateLimit) for f in h.filters):
+                h.addFilter(RateLimit())
 
 
 def every(seconds: float, name: str, fn: Callable[[float], object]) -> None:
@@ -114,9 +164,13 @@ def build(state: Path, port: int, creds: tuple[str, str]) -> SimpleNamespace:
     app.gitee_api = GiteeApi()
     app.repos = RepoCatalog(app.store, app.configs, app.gitee_api)
     app.cards = Cards(app.store, app.effects, app.outbox)
+    app.events = Events(state)
+    app.outbox.events = app.events
     app.tickets = Tickets(app.store, app.configs, app.effects, app.outbox, relay=app.relay, repos=app.repos,
-                          cards=app.cards)
-    app.intake = Intake(app.store, app.configs, app.tickets)
+                          cards=app.cards, events=app.events)
+    probe = lambda name: probe_all(app.store, time.time(), only=name, models=app.configs.current().probe_model)
+    app.repairs = Repairs(app.store, app.configs, app.outbox, probe, prompt=ROOT / "prompts" / "repair.md")
+    app.intake = Intake(app.store, app.configs, app.tickets, repairs=app.repairs)
     app.playground = Playground(app.store, app.configs, app.intake, app.outbox)
     app.evals = Evals(app.store, app.configs, app.tickets, app.outbox, repos=app.repos, cards=app.cards)
     app.api = FeishuApi(*creds)
@@ -133,6 +187,8 @@ def build(state: Path, port: int, creds: tuple[str, str]) -> SimpleNamespace:
                                        cards=app.cards)
     app.pbapi = PbApi(app.store, app.tickets, router=app.router_commands, is_router=app.router.is_router_token,
                       cards=app.cards)
+    app.files = FileDelivery(app.store, app.tickets, app.api, Archive(state), outbox=app.outbox)
+    app.pbapi.files = app.files
     app.hooks = Hooks(app.store, app.tickets, screen=lambda s: tmux.capture(s, 200), router=app.router)
     app.pr_poller = PrPoller(app.store, app.configs, app.intake, app.tickets, app.outbox, app.gitee_api)
     app.sources: list[Source] = [HistoryPoller(app.store, app.configs, app.intake, app.api), app.pr_poller]
@@ -160,7 +216,7 @@ def build(state: Path, port: int, creds: tuple[str, str]) -> SimpleNamespace:
                       sessions=tmux.sessions)
     app.admin = Admin(app.store, app.evals, app.tickets, configs=app.configs, shadow=app.executor.shadow,
                       outbox=app.outbox, relay=app.relay, views=app.views, router_commands=app.router_commands,
-                      probe=lambda name: probe_all(app.store, time.time(), only=name, models=app.configs.current().probe_model), tmux=tmux,
+                      probe=probe, repairs=app.repairs, tmux=tmux,
                       feishu_api=app.api, gitee_api=app.gitee_api, reconcile=app.group_reconciler.run_once, playground=app.playground)
     app.pbapi.grant = app.admin.grant
     app.admin_token = secrets.token_hex(16)
@@ -200,10 +256,13 @@ def serve(state: Path, port: int = 8787) -> None:
     every(5, "clone", app.cloner.run_once)        # 克隆最长 10 分钟，单独一个线程，不拖住派工和投递
     every(2, "router", app.router.run_once)
     every(PROBE_INTERVAL_S, "probe", lambda now: probe_all(app.store, now, models=app.configs.current().probe_model))  # 启动即探测一次，含真跑回合
+    every(30, "repair", app.repairs.run_once)   # 探测失败的 CLI：复测、配方、诊断；诊断要几分钟，单独一个线程
     every(600, "cleanup", app.executor.cleanup)
     every(600, "chat-names", lambda now: fill_chat_names(app.store, app.api, now))
     every(app.group_reconciler.interval_s, "groups", app.group_reconciler.run_once)  # 启动即对账一次，之后每小时
     every(3600, "user-names", lambda now: fill_user_names(app.store, app.api, now))
+    every(3, "file-release", app.files.run_once)   # 本人放行的文件：上传云文档并把链接发到原话题
+    every(600, "review", lambda now: weekly_review(app, now))   # 每周一 9 点后把复盘私聊给本人
     every(86400, "purge", app.intake.purge_text)
     every(86400, "purge-attachments", lambda now: purge_attachments(state / "attachments", now))  # 附件同正文，7 天后删
 
@@ -244,6 +303,20 @@ def accept(port: int, body: dict) -> int:
     return 0
 
 
+def weekly_review(app: SimpleNamespace, now: float) -> bool:
+    """每周一次：把过去 7 天的复盘私聊给本人。发没发过记在 kv 里，重启不重复发。"""
+    with app.store.tx() as tx:
+        if not review.weekly_due(now, tx.kv_get("review-week")):
+            return False
+        since = now - 7 * 86400
+        text = review.render(review.summarize(app.events.read(since, now), now), since, now)
+        app.outbox.queue(tx, key=f"review:{review.week_id(now)}", ticket_id=None, worker=None,
+                         channel=f"user:{app.configs.current().owner_open_id}", purpose="notice", text=text,
+                         reply_to=None, now=now, limit=len(text))
+        tx.kv_set("review-week", review.week_id(now))
+    return True
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="person_bot")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -257,7 +330,15 @@ def main(argv: list[str] | None = None) -> None:
     a.add_argument("--directory")
     a.add_argument("--title")
     a.add_argument("--port", type=int, default=int(os.environ.get("PERSON_BOT_PORT", "8787")))
+    r = sub.add_parser("review", help="读事件日志出复盘（不需要服务在运行）")
+    r.add_argument("--state", type=Path, default=Path("state"))
+    r.add_argument("--since", default="7d", help="回看多久：7d、24h、90m，默认 7d")
     args = p.parse_args(argv)
+    if args.cmd == "review":
+        now = time.time()
+        since = now - review.parse_since(args.since)
+        print(review.render(review.summarize(Events(args.state).read(since, now), now), since, now))
+        return
     if args.cmd == "serve":
         serve(args.state, args.port)
     elif args.cmd == "accept":

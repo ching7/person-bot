@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from typing import Literal
 
 import lark_oapi as lark
@@ -83,6 +84,24 @@ class FeishuApi:
             r = self.client.im.v1.message.create(
                 CreateMessageRequest.builder().receive_id_type(id_type).request_body(body).build())
         except Exception as e:
+            return Sent(False, False, -1, str(e), None)
+        return Sent.of(r.code, r.msg, r.data.message_id if r.success() and r.data else None)
+
+    def send_file(self, reply_to: str, path, uuid: str) -> Sent:
+        """机器人身份把本地文件作为文件消息回复到某条消息（先上传拿 file_key，再回复）。单文件上限 30 MB。"""
+        from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
+        try:
+            with open(path, "rb") as f:
+                up = self.client.im.v1.file.create(CreateFileRequest.builder().request_body(
+                    CreateFileRequestBody.builder().file_type("stream").file_name(os.path.basename(str(path)))
+                    .file(f).build()).build())
+            if not up.success() or not up.data:
+                return Sent.of(up.code, up.msg, None)
+            body = (ReplyMessageRequestBody.builder().content(json.dumps({"file_key": up.data.file_key}))
+                    .msg_type("file").reply_in_thread(False).uuid(uuid).build())
+            r = self.client.im.v1.message.reply(
+                ReplyMessageRequest.builder().message_id(reply_to).request_body(body).build())
+        except Exception as e:  # 网络层异常一律可重试
             return Sent(False, False, -1, str(e), None)
         return Sent.of(r.code, r.msg, r.data.message_id if r.success() and r.data else None)
 

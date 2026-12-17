@@ -15,6 +15,7 @@ class Outbox:
     def __init__(self, store: Store, effects: Effects):
         self.store = store
         self.effects = effects
+        self.events = None  # Events：启动时接上，记录没送达的通知
 
     @staticmethod
     def _put(tx: Tx, row: dict) -> None:
@@ -74,12 +75,22 @@ class Outbox:
             row["failures"] += 1
             row["error"] = error
             self._put(tx, row)
+            if row["failures"] == HEALTH_FAILURES:  # 连续失败到进入「待处理」的那一次记一条
+                self._notify_fail(row, "failing")
             effect = tx.get("effect", f"reply:{key}")
             if effect:
                 self.effects.failed(Effect.from_json(effect), error, now)
 
     def gone(self, key: str, reason: str, now: float) -> None:
-        self._update(key, now, state="dropped", error=reason, dropped_at=now)
+        row = self._update(key, now, state="dropped", error=reason, dropped_at=now)
+        if row is not None:
+            self._notify_fail(row, "dropped")
+
+    def _notify_fail(self, row: dict, state: str) -> None:
+        if self.events is not None:
+            channel = "私聊" if row["channel"].startswith("user:") else row["channel"].split(":", 1)[0]
+            self.events.log("notify_fail", ticket=None, chat=channel, actor="system", state=state,
+                            purpose=row["purpose"], failures=row["failures"], error=(row.get("error") or "")[:120])
 
     def withdraw(self, key: str, now: float) -> None:
         with self.store.tx() as tx:

@@ -26,7 +26,7 @@ PENDING_KINDS = {Stage.answer: "answer", Stage.review: "review", Stage.blocked: 
 STAGE_LABEL = {"delivery": "投递失败", "choose_repo": "等选仓库", "cloning": "克隆中", "answer": "等你回答", "review": "等你审阅", "blocked": "受阻",
                "failed": "失败", "queued": "排队", "idle": "等待后续", "working": "执行中", "ended": "已结束"}
 DECISION_LABEL = {"accept": "接单", "attach": "送入工单", "ignore": "忽略", "stop": "停止工单", "unavailable": "研判失败"}
-DISPOSITION_LABEL = {"repo-choice": "选仓库", "filtered": "已拦下", "delivered": "送入工单", "resumed": "送入工单", "queued": "待研判",
+DISPOSITION_LABEL = {"repo-choice": "选仓库", "repair": "CLI 修复确认", "filtered": "已拦下", "delivered": "送入工单", "resumed": "送入工单", "queued": "待研判",
                      "context": "只当背景"}
 # 库里存的旧版判定原因换成白话显示（gate.py 已改用新说法；旧记录最长保留 HISTORY_S）
 OLD_REASON = {"非人工消息": "机器人或系统发的消息", "本人拉 bot 进群": "本人把 bot 拉进群", "非本人拉群": "别人把 bot 拉进群",
@@ -61,6 +61,13 @@ def worker_seconds(t: Ticket) -> float | None:
     return max(0.0, finals[-1] - t.assignments[0].started_at)
 
 
+def WEB_BUILD() -> int:
+    try:
+        return int((Path(__file__).parent / "web" / "app.js").stat().st_mtime)
+    except OSError:
+        return 0
+
+
 class Views:
     def __init__(self, store: Store, configs: ConfigStore, tickets, relay, *, router_info: Callable[[], dict] = dict,
                  running_turns: Callable[[str], int] = lambda pool: 0, snapshot: Callable[[], dict] | None = None,
@@ -83,7 +90,7 @@ class Views:
                 "effects": tx.select("effect"),
                 "kv": {k: tx.kv_get(k) for k in ("feishu-chat-names", "feishu-chats", "dismissed", "cli-probe",
                                                   "router-problem", "stats-duplicates", "paused", "gitee-repos-error",
-                                                  "relay-dropped")},
+                                                  "relay-dropped", "owner-todos")},
                 "paused": is_paused(tx),
             }
 
@@ -180,6 +187,11 @@ class Views:
             t = by_id.get(x["ref"].get("ticket_id"))
             pending.append({"kind": "relay", "msg_id": x["msg_id"], "since": x["at"],
                             "ticket": self._ticket_row(t, effects, rs) if t else None})
+        for x in data["kv"]["owner-todos"] or []:  # worker 留给本人的事（pb report --owner-todo）
+            if not x.get("done_at"):
+                pending.append({"kind": "owner_todo", "todo_id": x["id"], "since": x["at"], "text": x["text"],
+                                "where": x.get("chat"), "short": x["short"], "title": x["title"],
+                                "options": self.tickets.todo_options(x)})
         with self.store.tx() as tx:
             problems = [r for r in tx.select("outbox", "state='pending'", order="seq") if r["failures"] >= HEALTH_FAILURES]
         for r in problems:
@@ -193,6 +205,7 @@ class Views:
                 counts[s] = counts.get(s, 0) + 1
         return {"pending": pending, "today": self._kpis(tickets, data["decisions"], day_start(now), now),
                 "week": self._kpis(tickets, data["decisions"], now - 7 * 86400, now), "counts": counts,
+                "build": WEB_BUILD(),  # 页面脚本的版本：变了页面自己刷新，免得开着的标签页一直用旧脚本
                 "slots": self._slots(), "clis": data["kv"]["cli-probe"] or [], "health": self._health(data, problems),
                 "policy_version": self.configs.current().version, "now": now,
                 "today_candidates": self._today_candidates(data["decisions"], day_start(now), now),
