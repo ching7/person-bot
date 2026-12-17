@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -225,11 +226,18 @@ def test_logo_assets_wired():
     assert 'rel="apple-touch-icon"' in html and "/static/apple-touch-icon.png" in html
     brand = js[js.index('class="brand"'):][:200]
     assert "<img" in brand
-    for name, size in (("logo.png", 256), ("favicon-32.png", 32), ("apple-touch-icon.png", 180)):
+    # 颜色类型 6 = RGBA 透明底；2 = RGB 不透明：iOS 和可遮罩图标会把透明处填黑，要自带底色
+    for name, size, color in (("logo.png", 256, 6), ("favicon-16.png", 16, 6), ("favicon-32.png", 32, 6),
+                              ("icon-192.png", 192, 6), ("icon-512.png", 512, 6),
+                              ("apple-touch-icon.png", 180, 2), ("icon-maskable-512.png", 512, 2)):
         data = (WEB / name).read_bytes()
         assert data[:8] == b"\x89PNG\r\n\x1a\n"
         assert struct.unpack(">II", data[16:24]) == (size, size), name
-        assert data[25] == 6, name  # 颜色类型 6 = RGBA：透明底
+        assert data[25] == color, name
+    assert 'rel="manifest"' in html and "/static/site.webmanifest" in html
+    manifest = json.loads((WEB / "site.webmanifest").read_text())
+    for icon in manifest["icons"]:   # 清单里列的图标文件都在
+        assert (WEB / icon["src"].removeprefix("/static/")).is_file(), icon
 
 
 @pytest.mark.skipif(not Path(NODE).exists(), reason="没有 node")
@@ -297,3 +305,31 @@ const answer = (index, value) => requests[index].resolve({ok: true, json: async 
 """
     r = subprocess.run([NODE, "-e", code, str(WEB)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-4000:]
+
+
+def test_mascot_wired_with_router_poses():
+    """右下角立绘：router 的每个姿势都有图；worker 的图按 CLI 取，缺图时退回文字牌（同人图不随公开版分发）。"""
+    js = (WEB / "app.js").read_text()
+    assert '<Mascot v-if="mascotOn" :home="home" @go="go"/>' in js and "Config, Mascot }" in js
+    names = lambda const: re.search(rf"const {const} = \[(.*?)\];", js).group(1).replace('"', "").replace(" ", "").split(",")
+    poses, fun = names("POSES"), names("FUN_POSES")
+    assert {"base", "wave", "think", "dispatch", "cheer", "panic", "wrench", "pause", "sleep", "poke"} == set(poses) and len(fun) >= 6
+    for name in [f"router-{p}.webp" for p in poses + fun + ["blink"]] + ["avatar.webp"]:
+        data = (WEB / "mascot" / name).read_bytes()
+        assert data[:4] == b"RIFF" and data[8:12] == b"WEBP", name
+    # worker 的图不保证存在：标准立绘和各工作状态图都有缺图时的退路
+    assert names("WORKER_POSES") == ["work", "search", "ask", "wait", "done"]
+    assert "'worker-' + w.cli + '.webp'" in js and '@error="missing[w.cli] = true"' in js
+    assert "'worker-' + w.cli + '-' + p + '.webp'" in js and "@error=\"missing[w.cli + '-' + p] = true\"" in js
+    html = (WEB / "admin.html").read_text()
+    assert ".mascot{position:fixed" in html and "prefers-reduced-motion:reduce){.mascot" in html
+
+
+def test_mascot_blink_overlays_eyes_and_has_switch():
+    """眨眼是叠在站姿上的一小块图，不整张换图（整张淡入淡出会闪）；立绘能在侧栏关掉。"""
+    js = (WEB / "app.js").read_text()
+    assert '<img class="blink" :class="{on: blinking}"' in js and '"blink"' not in re.search(r"const POSES = \[(.*?)\];", js).group(1)
+    html = (WEB / "admin.html").read_text()
+    assert ".mascot-router>img.blink{z-index:2;transition:none" in html
+    assert "transition:opacity 0s .2s" in html   # 旧姿势等新姿势完全显示后再撤
+    assert 'localStorage.getItem("pb-mascot-on")' in js and 'class="side-switch"' in js and "setMascotOn(false)" in js

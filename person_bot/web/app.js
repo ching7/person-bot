@@ -392,7 +392,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         <div class="event-note">已忽略 {{ data.queue.duplicates }} 次重复推送</div>
       </div>
       <div class="mini"><h3>本机 CLI <span><span v-if="data.clis.length" class="muted fs12" title="每 30 分钟自动探测，worker 用的 CLI 会真跑一个回合">{{ ago(Math.max(...data.clis.map(c => c.at || 0))) }}</span><el-button size="small" text @click="probe">↻ 探测</el-button><a @click="$emit('go','config/agents')">详情 ›</a></span></h3>
-        <div class="clis"><div v-for="c in data.clis" :key="c.name" :class="'s-' + c.status" :title="[c.identity, c.work, c.detail].filter(Boolean).join(' · ')">{{ c.name }}<span class="v">{{ c.status === 'ok' ? (c.version || '').replace(/^[^0-9]*/, '').split(' ')[0] : CLI_STATUS[c.status] }}</span></div></div>
+        <div class="clis"><div v-for="c in data.clis" :key="c.name" :class="'s-' + c.status" :title="[c.identity, c.work, c.detail].filter(Boolean).join(' · ')">{{ c.name }}<span class="v">{{ c.status === 'ok' ? (c.version || '').replace(/^[^0-9]*/, '').split(/[ ,]/)[0] : CLI_STATUS[c.status] }}</span></div></div>
       </div>
     </div>
   </div>
@@ -1305,10 +1305,254 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   };
 
   // ---- 外壳与路由 ----
+
+  // ---- 右下角立绘：router 常驻；每张进行中的工单出一个 worker，立绘按它用的 CLI 换 ----
+  const MASCOT = "/static/mascot/";
+  const POSES = ["base", "wave", "think", "dispatch", "cheer", "panic", "wrench", "pause", "sleep", "poke"];
+  const FUN_POSES = ["sip", "stretch", "music", "read", "cookie", "peek", "cat", "phone"];   // 空闲时随机做的小动作
+  const WORKER_POSES = ["work", "search", "ask", "wait", "done"];   // worker 的工作状态图：worker-<cli>-<状态>.webp，缺图退回标准立绘
+  function loadMascotOn() { try { return localStorage.getItem("pb-mascot-on") !== "0"; } catch (e) { return true; } }
+  const mascotOn = Vue.ref(loadMascotOn());
+  function setMascotOn(v) { mascotOn.value = v; try { localStorage.setItem("pb-mascot-on", v ? "1" : "0"); } catch (e) { /* 不存也能用 */ } }
+  const WORKER_NAME = { claude: "Claude", codex: "Codex", dsh: "DeepSeek" };
+  const WORKER_WAIT = { answer: "等你回答", choose_repo: "等你选仓库", review: "等你审阅", blocked: "受阻", failed: "失败", delivery: "投递失败" };
+  const WORKER_QUEUE = { queued: "排队中", cloning: "克隆仓库中" };
+  const PENDING_SAY = { answer: "等你回答", review: "等你审阅", choose_repo: "等你选仓库", owner_todo: "等你处理", stalled: "疑似卡住",
+    blocked: "受阻", failed: "失败", delivery: "投递失败", unavailable: "研判失败", outbox: "回复发送失败", relay: "router 漏收", repair: "修复待确认" };
+  const MASCOT_MAX_WORKERS = 3, SLEEP_AFTER_MS = 20 * 60 * 1000;
+  function mascotPrefs() {
+    try { return { right: 16, bottom: 16, collapsed: window.innerWidth < 900, ...JSON.parse(localStorage.getItem("pb-mascot") || "{}") }; }
+    catch (e) { return { right: 16, bottom: 16, collapsed: false }; }
+  }
+  // 演示用的假数据：逐个摆出各状态，不碰真实工单
+  const MASCOT_DEMO = [
+    ["空闲", {}],
+    ["空闲时的小动作（随机轮换）", { fun: true }],
+    ["router 研判中", { evaluating: 1 }],
+    ["派给 Claude", { active: [{ id: "d1", short: "T-0101", title: "查一下登录报错", cli: "claude", stage: "working" }] }],
+    ["再派给 Codex 和 DeepSeek", { active: [{ id: "d1", short: "T-0101", title: "查一下登录报错", cli: "claude", stage: "working" },
+      { id: "d2", short: "T-0102", title: "改迁移脚本", cli: "codex", stage: "working" }, { id: "d3", short: "T-0103", title: "群总结", cli: "dsh", stage: "queued" }] }],
+    ["worker 有问题要问你", { active: [{ id: "d1", short: "T-0101", title: "查一下登录报错", cli: "claude", stage: "answer" },
+      { id: "d2", short: "T-0102", title: "改迁移脚本", cli: "codex", stage: "working" }], pending: [{ kind: "answer", ticket: { short: "T-0101" } }] }],
+    ["一张工单完成", { active: [{ id: "d2", short: "T-0102", title: "改迁移脚本", cli: "codex", stage: "working" }],
+      recent_done: [{ id: "d1", short: "T-0101", worker_s: 133 }] }],
+    ["CLI 探测异常", { clis: [{ name: "dsh", status: "broken" }] }],
+    ["服务异常", { health: { state: "degraded", reasons: ["飞书长连接断开"] } }],
+    ["已暂停", { health: { state: "paused", reasons: ["已暂停处理"] } }],
+    ["没事可做，打瞌睡", { asleep: true }],
+  ];
+  const Mascot = {
+    props: ["home"], emits: ["go"],
+    setup(props, { emit }) {
+      const prefs = reactive(mascotPrefs());
+      const save = () => { try { localStorage.setItem("pb-mascot", JSON.stringify(prefs)); } catch (e) { /* 不存也能用 */ } };
+      const demo = ref(null), demoName = ref("");
+      const data = computed(() => demo.value || props.home || {});
+      const flash = ref(null);      // 一次性动作：{pose, text}，几秒后回到常态
+      const tip = ref(null);        // 点出来的气泡：{who: 'router' | 工单 id, text, go}
+      const blink = ref(false), fun = ref(null), shown = ref([]), missing = reactive({}), menu = ref(false);
+      const lastChange = ref(Date.now()), clock = ref(Date.now());
+      let flashTimer, tipTimer, timers = [], known = null, knownPending = 0, pokes = [];
+
+      // 跑不通、未安装之类才举扳手；「身份异常」只在点开时提一句，不常驻报警
+      const badCli = computed(() => (data.value.clis || []).find(c => c.status && c.status !== "ok" && c.status !== "warn"));
+      const warnCli = computed(() => (data.value.clis || []).filter(c => c.status === "warn").map(c => c.name));
+      const pending = computed(() => data.value.pending || []);
+      const health = computed(() => data.value.health || { state: "ok", reasons: [] });
+      const busy = computed(() => (data.value.active || []).length > 0 || (data.value.evaluating || 0) > 0);
+      const asleep = computed(() => data.value.asleep || (!busy.value && !pending.value.length &&
+        (new Date(clock.value).getHours() < 7 || clock.value - lastChange.value > SLEEP_AFTER_MS)));
+      // 常态姿势：越靠前越要紧
+      const steady = computed(() => health.value.state === "degraded" ? "panic" : health.value.state === "paused" ? "pause"
+        : pending.value.length ? "wave" : badCli.value ? "wrench" : data.value.evaluating ? "think" : asleep.value ? "sleep" : "base");
+      const pose = computed(() => (flash.value && flash.value.pose) || (steady.value === "base" && fun.value) || steady.value);
+      const blinking = computed(() => blink.value && pose.value === "base");   // 眨眼只在眼睛位置叠一小块图，底图不动
+      const alertText = computed(() => {
+        if (health.value.state === "degraded") return health.value.reasons[0];
+        if (health.value.state === "paused") return "已暂停处理";
+        if (pending.value.length) {
+          const p = pending.value[0], what = PENDING_SAY[p.kind] || "等你处理";
+          return (p.ticket && p.ticket.short ? p.ticket.short + " " : "") + what + (pending.value.length > 1 ? "，共 " + pending.value.length + " 件" : "");
+        }
+        if (badCli.value) return badCli.value.name + " " + (CLI_STATUS[badCli.value.status] || "异常");
+        return "";
+      });
+      const routerSay = computed(() => (flash.value && flash.value.text) || (tip.value && tip.value.who === "router" && tip.value.text) || alertText.value
+        || (data.value.evaluating ? "研判中…" : ""));
+      const summary = () => {
+        const h = data.value, n = (h.active || []).length;
+        if (!n && warnCli.value.length && !asleep.value) return warnCli.value.join("、") + " 身份异常，其余正常";
+        if (n) return n + " 张工单在处理" + (h.slots ? "，槽位 " + h.slots.auto.used + "/" + h.slots.auto.limit : "");
+        if (asleep.value) return "没活儿，眯一会儿…";
+        return h.today ? "今天 " + h.today.tickets + " 单" + (h.week && h.week.success_rate != null ? "，7 天成功率 " + fmtPct(h.week.success_rate) : "") : "值班中";
+      };
+
+      function act1(poseName, text, ms) {
+        clearTimeout(flashTimer); flash.value = { pose: poseName, text };
+        flashTimer = setTimeout(() => { flash.value = null; }, ms || 4200);
+      }
+      function say(who, text, go) { clearTimeout(tipTimer); tip.value = { who, text, go }; tipTimer = setTimeout(() => { tip.value = null; }, 5000); }
+      const view = (a, extra) => ({ ...a, name: WORKER_NAME[a.cli] || a.cli || "worker", wait: WORKER_WAIT[a.stage], queue: WORKER_QUEUE[a.stage], ...extra });
+      // worker 当前该用哪张图：交差 done、等人 ask、排队 wait、干活时在 work / search 之间换；没有那张图就用标准立绘
+      const alt = reactive({});
+      function workerPose(w) {
+        const want = w.leaving ? (w.ok ? "done" : "") : w.wait ? "ask" : w.queue ? "wait" : w.entering ? "" : alt[w.id] ? "search" : "work";
+        return want && !missing[w.cli + "-" + want] ? want : "";
+      }
+
+      // 工单进出场：新来的 = router 递出工单，worker 入场；走掉的 = worker 把结果交回来，router 收下
+      watch(() => (data.value.active || []), (list) => {
+        const first = known === null, ids = new Set(list.map(a => a.id)), before = known || new Set();
+        const done = new Map((data.value.recent_done || []).map(d => [d.id, d]));
+        const next = [];
+        for (const a of list.slice(0, MASCOT_MAX_WORKERS)) {
+          const old = shown.value.find(w => w.id === a.id && !w.leaving);
+          const fresh = !first && !before.has(a.id);
+          next.push(view(a, { entering: fresh || !!(old && old.entering) }));
+          if (fresh) {
+            act1("dispatch", a.short + " 交给 " + (WORKER_NAME[a.cli] || a.cli) + " 了");
+            timers.push(setTimeout(() => { const w = shown.value.find(x => x.id === a.id); if (w) w.entering = false; }, 1800));
+          }
+        }
+        for (const w of shown.value) {
+          if (ids.has(w.id) || w.leaving) { if (w.leaving) next.push(w); continue; }
+          const d = done.get(w.id);
+          next.push({ ...w, leaving: true, wait: null, queue: null, ok: !!d });
+          if (d) act1("cheer", w.short + " 搞定" + (d.worker_s ? "，用时 " + fmtDur(d.worker_s) : ""), 5000);
+          timers.push(setTimeout(() => { shown.value = shown.value.filter(x => !(x.id === w.id && x.leaving)); }, 1700));
+        }
+        shown.value = next; known = ids;
+        if (!first) lastChange.value = Date.now();
+      }, { immediate: true, deep: true });
+      watch(() => pending.value.length, (n) => {
+        if (n > knownPending && known !== null && knownPending >= 0) act1("wave", alertText.value, 4500);
+        if (n !== knownPending) lastChange.value = Date.now();
+        knownPending = n;
+      });
+      watch(() => data.value.evaluating, () => { lastChange.value = Date.now(); });
+      const more = computed(() => Math.max(0, (data.value.active || []).length - MASCOT_MAX_WORKERS));
+
+      function clickRouter() {
+        if (moved) return;
+        const now = Date.now(); pokes = pokes.filter(t => now - t < 1500); pokes.push(now);
+        if (pokes.length >= 3) { pokes = []; return act1("poke", "别戳啦，在值班呢", 1800); }
+        if (pending.value.length || health.value.state !== "ok") return say("router", alertText.value, "home");
+        if (badCli.value) return say("router", alertText.value, "config/agents");
+        say("router", summary());
+      }
+      function clickWorker(w) { if (!moved) say(w.id, w.short + " " + (w.title || "") + " · " + (w.wait || w.queue || "处理中"), "tickets"); }
+      function follow() { const t = tip.value; if (t && t.go) { emit("go", t.go); tip.value = null; } else if (alertText.value && !flash.value) clickRouter(); }
+
+      // 拖动：按住 router 拖到别处，位置记在浏览器里
+      let drag = null, moved = false;
+      function down(e) { if (e.button) return; drag = { x: e.clientX, y: e.clientY, right: prefs.right, bottom: prefs.bottom }; moved = false;
+        window.addEventListener("pointermove", move); window.addEventListener("pointerup", up, { once: true }); window.addEventListener("pointercancel", up, { once: true }); }
+      function move(e) {
+        if (!(e.buttons & 1)) return up();   // 松开事件可能收不到（Ctrl+点按弹菜单、窗口失焦），不能一直跟着鼠标跑
+        const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+        if (!moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+        moved = true;
+        prefs.right = Math.max(0, Math.min(window.innerWidth - 80, drag.right - dx));
+        prefs.bottom = Math.max(0, Math.min(window.innerHeight - 80, drag.bottom - dy));
+      }
+      function up() { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", up); if (moved) { save(); setTimeout(() => { moved = false; }, 0); } }
+      function collapse(v) { prefs.collapsed = v; menu.value = false; save(); }
+      function reset() { prefs.right = 16; prefs.bottom = 16; menu.value = false; save(); }
+
+      let demoTimer, demoAt = 0;
+      const demoHold = ref(false);
+      function stopDemo() { clearTimeout(demoTimer); demo.value = null; demoName.value = ""; demoHold.value = false; known = null; shown.value = []; }
+      function holdDemo() { demoHold.value = !demoHold.value; clearTimeout(demoTimer); if (!demoHold.value) playDemo(demoAt + 1); }
+      function nextDemo() { clearTimeout(demoTimer); playDemo(demoAt + 1); }
+      function playDemo(i) {
+        menu.value = false; clearTimeout(demoTimer); demoAt = i;
+        if (i >= MASCOT_DEMO.length) return stopDemo();
+        const [name, patch] = MASCOT_DEMO[i];
+        if (i === 0) { known = null; shown.value = []; }
+        demoName.value = "演示 " + (i + 1) + "/" + MASCOT_DEMO.length + "：" + name;
+        demo.value = { active: [], pending: [], clis: [], recent_done: [], evaluating: 0, health: { state: "ok", reasons: [] },
+          today: { tickets: 4 }, week: { success_rate: 0.83 }, slots: { auto: { used: (patch.active || []).length, limit: 4 } }, ...patch };
+        if (!demoHold.value) demoTimer = setTimeout(() => playDemo(i + 1), 5200);
+      }
+
+      let blinkTimer, minute, ping, funTimer, funOff;
+      const pinging = ref(null);   // 干活中的 worker 隔一阵向 router 报个平安
+      onMounted(() => {
+        const loop = () => { blinkTimer = setTimeout(() => { blink.value = true; setTimeout(() => { blink.value = false; loop(); }, 170); }, 2600 + Math.random() * 3400); };
+        loop();
+        minute = setInterval(() => { clock.value = Date.now(); }, 60000);
+        // 空闲时隔一阵随机做个小动作，几秒后回到站姿；演示里的那一步连着换，方便看全
+        const play = () => {
+          const quick = !!data.value.fun;
+          funTimer = setTimeout(() => {
+            if (steady.value === "base" && !flash.value && !document.hidden) {
+              const rest = FUN_POSES.filter(p => p !== play.last && !missing["router-" + p]);
+              play.last = fun.value = rest[Math.floor(Math.random() * rest.length)] || null;
+              funOff = setTimeout(() => { fun.value = null; }, quick ? 1500 : 5000 + Math.random() * 3000);
+            }
+            play();
+          }, quick ? 1700 : 14000 + Math.random() * 16000);
+        };
+        play();
+        watch(() => !!data.value.fun, () => { clearTimeout(funTimer); play(); });
+        ping = setInterval(() => {
+          const ws = shown.value.filter(w => !w.leaving && !w.wait && !w.queue);
+          if (!ws.length || flash.value) return;
+          pinging.value = ws[Math.floor(Math.random() * ws.length)].id;
+          for (const w of ws) if (Math.random() < 0.5) alt[w.id] = !alt[w.id];
+          timers.push(setTimeout(() => { pinging.value = null; }, 1500));
+        }, 20000);
+      });
+      onUnmounted(() => { up(); [blinkTimer, flashTimer, tipTimer, demoTimer, funTimer, funOff, ...timers].forEach(clearTimeout); clearInterval(minute); clearInterval(ping); });
+      return { MASCOT, POSES, FUN_POSES, WORKER_POSES, workerPose, blinking, setMascotOn, prefs, pose, steady, routerSay, tip, shown, more, missing, menu, pending, demoName, pinging, alertText,
+        clickRouter, clickWorker, follow, down, collapse, reset, playDemo, stopDemo, holdDemo, nextDemo, demoHold };
+    },
+    template: `
+<div class="mascot" :class="{collapsed: prefs.collapsed}" :style="{right: prefs.right + 'px', bottom: prefs.bottom + 'px'}" aria-live="polite">
+  <button v-if="prefs.collapsed" class="mascot-mini" @click="collapse(false)" title="展开值班助手">
+    <img :src="MASCOT + 'avatar.webp'" alt="值班助手" width="48" height="48"><span v-if="pending.length" class="badge">{{ pending.length }}</span>
+    <span v-else-if="shown.length" class="dot"></span></button>
+  <template v-else>
+    <div v-if="demoName" class="mascot-demo">{{ demoName }} <button @click="holdDemo">{{ demoHold ? '继续' : '暂停' }}</button><button @click="nextDemo">下一个</button><button @click="stopDemo">停止</button></div>
+    <div class="mascot-stage">
+      <span v-if="more" class="mascot-more" title="还有工单在处理">+{{ more }}</span>
+      <div v-for="w in shown" :key="w.id + (w.leaving ? '-out' : '')" class="mascot-worker"
+           :class="{entering: w.entering, leaving: w.leaving, waiting: w.wait, queued: w.queue, working: !w.wait && !w.queue && !w.leaving, pinging: pinging === w.id}"
+           @click="clickWorker(w)" :title="w.short + ' · ' + w.name">
+        <div v-if="tip && tip.who === w.id" class="mascot-bubble" @click.stop="follow">{{ tip.text }}</div>
+        <span v-if="w.entering" class="mascot-card in">{{ w.short }}</span>
+        <span v-if="w.leaving" class="mascot-card out">{{ w.ok ? '✓' : '×' }}</span>
+        <span v-if="pinging === w.id" class="mascot-card ping">…</span>
+        <span v-if="w.wait" class="mascot-mark ask" :title="w.wait">?</span>
+        <span v-else-if="w.queue" class="mascot-mark wait" :title="w.queue">⏳</span>
+        <span v-else-if="!w.leaving" class="mascot-mark typing" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div v-if="!missing[w.cli]" class="mascot-art">
+          <img class="std" :class="{on: !workerPose(w)}" :src="MASCOT + 'worker-' + w.cli + '.webp'" :alt="w.name" draggable="false" @error="missing[w.cli] = true">
+          <template v-for="p in WORKER_POSES" :key="p"><img v-if="!missing[w.cli + '-' + p]" :class="{on: workerPose(w) === p}"
+            :src="MASCOT + 'worker-' + w.cli + '-' + p + '.webp'" alt="" draggable="false" @error="missing[w.cli + '-' + p] = true"></template>
+        </div>
+        <span v-else class="mascot-chip">{{ w.name }}</span>
+        <span class="mascot-tag">{{ w.short }}</span>
+      </div>
+      <div class="mascot-router" :class="'is-' + pose" @pointerdown="down" @click="clickRouter" @contextmenu.prevent="menu = !menu" title="点一下看状态，右键更多，可拖动">
+        <div v-if="routerSay" class="mascot-bubble" :class="{alert: alertText && routerSay === alertText}" @click.stop="follow">{{ routerSay }}</div>
+        <img v-for="p in POSES" :key="p" :src="MASCOT + 'router-' + p + '.webp'" :class="{on: pose === p}" alt="" draggable="false">
+        <template v-for="p in FUN_POSES" :key="p"><img v-if="!missing['router-' + p]" :src="MASCOT + 'router-' + p + '.webp'" :class="{on: pose === p}"
+          alt="" draggable="false" @error="missing['router-' + p] = true"></template>
+        <img class="blink" :class="{on: blinking}" :src="MASCOT + 'router-blink.webp'" alt="" draggable="false">
+        <div v-if="menu" class="mascot-menu" @click.stop @pointerdown.stop>
+          <button @click="collapse(true)">收起</button><button @click="playDemo(0)">演示各状态</button><button @click="reset">回到右下角</button>
+          <button @click="setMascotOn(false)">关闭立绘（侧栏可再打开）</button></div>
+      </div>
+    </div>
+  </template>
+</div>`,
+  };
+
   const PAGES = [["home", "◐ 待处理"], ["playground", "✳ 演练场"], ["tickets", "▤ 工单"], ["conversations", "☰ 对话摘要"],
     ["stats", "▥ 统计"], ["config", "⚙ 配置"]];
   const App = {
-    components: { Home, Playground, Tickets, Conversations, Stats, Config },
+    components: { Home, Playground, Tickets, Conversations, Stats, Config, Mascot },
     setup() {
       // 兼容旧的消息队列书签，统一落到首页。
       const readRoute = () => {
@@ -1342,11 +1586,15 @@ if (typeof window !== "undefined" && window.Vue) (function () {
           if (mine === seq) loadError.value = "刷新失败：" + e.message + (home.value ? "。当前显示上次数据。" : "。请重试。");
         } finally { if (mine === seq) loading.value = false; }
       };
+      // 「刷新」按钮只在手动点的时候转圈：后台每 10 秒的轮询也让它转，按钮会跟着一闪一闪地变宽
+      const refreshing = ref(false);
+      const refresh = async () => { refreshing.value = true; try { await loadHome(); } finally { refreshing.value = false; } };
       // 首页与队列一起刷新；离开首页停止轮询，写操作后同步刷新两部分。
-      let timer; onMounted(() => { loadHome(); timer = setInterval(() => { if (page.value === "home" && !loading.value) loadHome(); }, 10000); });
+      let timer; onMounted(() => { loadHome(); let beat = 0;
+      timer = setInterval(() => { beat++; if (!loading.value && (page.value === "home" || (mascotOn.value && beat % 3 === 0))) loadHome(); }, 10000); });  // 其他页面 30 秒一次，供右下角立绘用
       onUnmounted(() => { clearInterval(timer); window.removeEventListener("hashchange", onHashChange); seq++; });
       watch(page, () => loadHome());
-      return { PAGES, page, tab, sub, go, home, loadHome, loading, loadError, updatedAt, THEMES, theme, setTheme };
+      return { PAGES, page, tab, sub, go, home, loadHome, refresh, refreshing, loading, loadError, updatedAt, THEMES, theme, setTheme, mascotOn, setMascotOn };
     },
     template: `
 <div class="shell">
@@ -1355,18 +1603,20 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     <button v-for="[k, label] in PAGES" :key="k" class="nav" :class="{on: page === k}" @click="go(k)">{{ label }}
       <span v-if="k === 'home' && home && home.pending.length" class="badge">{{ home.pending.length }}</span></button>
     <div class="themeseg"><button v-for="[k, label] in THEMES" :key="k" :class="{on: theme === k}" @click="setTheme(k)">{{ label }}</button></div>
+    <label class="side-switch">右下角立绘<el-switch size="small" :model-value="mascotOn" @update:model-value="setMascotOn" aria-label="右下角立绘"/></label>
     <div class="foot" v-if="home">{{ home.health.state === 'ok' ? '● 运行正常' : home.health.state === 'paused' ? '⏸ 已暂停处理' : '● ' + home.health.reasons[0] }}<br>
       规则版本 v{{ home.policy_version }} · worker {{ home.slots.auto.used }}/{{ home.slots.auto.limit }}</div>
   </aside>
   <main class="main" :class="{'home-main': page === 'home', 'config-main': page === 'config'}">
     <div v-if="loadError" class="refresh-error" role="alert"><span>{{ loadError }}</span><el-button size="small" :loading="loading" @click="loadHome">重试</el-button></div>
-    <Home v-if="page === 'home'" :data="home" :loading="loading" :updated-at="updatedAt" @refresh="loadHome" @go="go"/>
+    <Home v-if="page === 'home'" :data="home" :loading="refreshing || (loading && !home)" :updated-at="updatedAt" @refresh="refresh" @go="go"/>
     <Playground v-else-if="page === 'playground'"/>
     <Tickets v-else-if="page === 'tickets'"/>
     <Conversations v-else-if="page === 'conversations'"/>
     <Stats v-else-if="page === 'stats'"/>
     <Config v-else-if="page === 'config'" :tab="tab" :focus="sub" @tab="(t) => go('config/' + t)"/>
   </main>
+  <Mascot v-if="mascotOn" :home="home" @go="go"/>
 </div>`,
   };
 

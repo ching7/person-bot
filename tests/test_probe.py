@@ -148,6 +148,42 @@ def test_probe_identity_warn(tmp_path):
     assert r["status"] == "warn" and r["identity"] == "未登录"
 
 
+def test_identity_timeout_is_warn_not_failing(tmp_path):
+    """身份检查连不上对端（不在公司网络）：版本已经查到，只算身份异常，不触发自动修复。"""
+    b = tmp_path / "gcode"
+    b.write_text("")
+    r = probe("gcode", run=fake({"version": (0, "0.7.2"), "auth status": "timeout"}), spec={**PROBES["gcode"], "bin": str(b)})
+    assert r["status"] == "warn" and r["version"] == "0.7.2" and "无响应" in r["identity"]
+
+
+def test_lark_cli_checks_owner_identity(tmp_path):
+    b = tmp_path / "lark-cli"
+    b.write_text("")
+    k, spec = "api GET /open-apis/authen/v1/user_info", {**PROBES["lark-cli"], "bin": str(b)}
+    r = probe("lark-cli", run=fake({k: (0, json.dumps({"code": 0, "data": {"name": "林晓"}}))}), spec=spec)
+    assert r["status"] == "ok" and r["identity"] == "本人：林晓"
+    r = probe("lark-cli", run=fake({k: (1, json.dumps({"code": 99991668, "msg": "token expired"}))}), spec=spec)
+    assert r["status"] == "warn" and r["identity"] == "token expired"
+
+
+def test_probe_can_run_a_script_with_an_interpreter(tmp_path):
+    """pre：由解释器执行的脚本排在所有参数前面；脚本不在算未安装。"""
+    def parse(out):
+        try:
+            return True, json.loads(out)["account"]
+        except json.JSONDecodeError:
+            return False, out.strip()[:80]
+    node, script = tmp_path / "node", tmp_path / "tool.mjs"
+    node.write_text("")
+    spec = {"use": "示例", "bin": str(node), "pre": [str(script)], "version": None, "identity": ["whoami"], "parse": parse}
+    assert probe("tool", spec=spec)["status"] == "missing"
+    script.write_text("")
+    r = probe("tool", run=fake({f"{script} whoami": (0, json.dumps({"account": "linxiao"}))}), spec=spec)
+    assert r["status"] == "ok" and r["identity"] == "linxiao" and r["path"] == str(script)
+    r = probe("tool", run=fake({f"{script} whoami": (2, "会话失效")}), spec=spec)
+    assert r["status"] == "warn" and r["identity"] == "会话失效"
+
+
 def test_probe_missing_binary():
     r = probe("git", spec={**PROBES["git"], "bin": "/nope/git"})
     assert r["status"] == "missing"
@@ -170,11 +206,11 @@ def test_tmux_counts_pb_sessions(tmp_path):
 
 def test_probe_all_writes_kv_and_single_merges(store):
     rows = probe_all(store, 5.0, run=fake({}), tmux=FakeTmux())
-    assert {r["name"] for r in rows} == set(PROBES) and len(PROBES) == 8
+    assert {r["name"] for r in rows} == set(PROBES) and len(PROBES) == 11
     probe_all(store, 9.0, only="git", run=fake({}))
     with store.tx() as tx:
         kv = tx.kv_get("cli-probe")
-    assert len(kv) == 8 and next(r for r in kv if r["name"] == "git")["at"] == 9.0
+    assert len(kv) == 11 and next(r for r in kv if r["name"] == "git")["at"] == 9.0
 
 
 def test_dsh_reaps_leftover_probe_sessions(tmp_path):

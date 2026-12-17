@@ -199,17 +199,25 @@ class Views:
                             "ticket": r["ticket_id"], "purpose": r["purpose"]})
         pending.sort(key=lambda p: p["since"])
         counts: dict[str, int] = {}
+        active = []   # 进行中的工单：右下角立绘按它决定出场的 worker（哪种 CLI、在干活还是在等人）
         for t in tickets:
             if t.state == TicketState.open:
                 s = self._stage(t, effects)
                 counts[s] = counts.get(s, 0) + 1
+                if s != "idle":   # idle = 这一轮已经交差，只是话题还没过期
+                    active.append({"id": t.id, "short": short(t.id, t.seq), "title": t.title, "cli": t.cli,
+                                   "worker": t.worker.value, "stage": s})
+        with self.store.tx() as tx:
+            evaluating = sum(1 for (v,) in tx.db.execute("SELECT value FROM thread WHERE active=1").fetchall()
+                             if json.loads(v).get("evaluating"))
         return {"pending": pending, "today": self._kpis(tickets, data["decisions"], day_start(now), now),
                 "week": self._kpis(tickets, data["decisions"], now - 7 * 86400, now), "counts": counts,
                 "build": WEB_BUILD(),  # 页面脚本的版本：变了页面自己刷新，免得开着的标签页一直用旧脚本
                 "slots": self._slots(), "clis": data["kv"]["cli-probe"] or [], "health": self._health(data, problems),
                 "policy_version": self.configs.current().version, "now": now,
                 "today_candidates": self._today_candidates(data["decisions"], day_start(now), now),
-                "recent_done": self._recent_done(tickets, data, now)}
+                "recent_done": self._recent_done(tickets, data, now),
+                "active": active, "evaluating": evaluating}
 
     @staticmethod
     def _today_candidates(decisions: list[Decision], since: float, now: float) -> dict:

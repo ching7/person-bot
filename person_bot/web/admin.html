@@ -15,9 +15,12 @@
 })();
 </script>
 <!-- ?v=：浏览器会长期缓存站点图标，换图时改这个数 -->
-<link rel="icon" href="/static/favicon.ico?v=2" sizes="any">
-<link rel="icon" type="image/png" href="/static/favicon-32.png?v=2">
-<link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=2">
+<link rel="icon" href="/static/favicon.ico?v=4" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=4">
+<link rel="icon" type="image/png" sizes="16x16" href="/static/favicon-16.png?v=4">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=4">
+<link rel="manifest" href="/static/site.webmanifest?v=4">
+<meta name="theme-color" content="#C96442">
 <link rel="stylesheet" href="/static/vendor/element-plus.css">
 <link rel="stylesheet" href="/static/vendor/element-plus-dark.css">
 <style>
@@ -350,6 +353,80 @@ table.dur tr+tr td{border-top:1px solid var(--line)}
   .home-stats-body{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
   .home-refresh{gap:6px}.homehead .sub{font-size:12px}
 }
+/* 右下角立绘：router 常驻，worker 随工单进出场。位置由脚本写 right / bottom */
+.mascot{position:fixed;z-index:60;pointer-events:none;user-select:none;-webkit-user-select:none}
+.mascot-stage{display:flex;align-items:flex-end;gap:2px}
+.mascot-router,.mascot-worker,.mascot-mini,.mascot-demo,.mascot-more{pointer-events:auto}
+.mascot-router{position:relative;width:95px;height:170px;cursor:grab;touch-action:none;animation:pb-breathe 3.6s ease-in-out infinite;transform-origin:50% 100%}
+.mascot-router:active{cursor:grabbing}
+/* 换姿势：新图先盖上来，旧图等它完全显示后再撤，中间不会出现两张都半透明的一闪 */
+.mascot-router>img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;object-position:50% 100%;opacity:0;transition:opacity 0s .2s;filter:drop-shadow(0 3px 5px rgba(31,30,29,.18))}
+.mascot-router>img.on{opacity:1;z-index:1;transition:opacity .2s}
+.mascot-router>img.blink{z-index:2;transition:none;filter:none}
+.mascot-router.is-music{animation:pb-sway 1.1s ease-in-out infinite}
+.mascot-router.is-stretch{animation:pb-stretch 2.4s ease-in-out}
+.mascot-router.is-peek{animation:pb-peek 2.2s ease-in-out infinite}
+.mascot-router.is-wave{animation:pb-hop 1.1s ease-in-out infinite}
+.mascot-router.is-cheer{animation:pb-hop .55s ease-in-out infinite}
+.mascot-router.is-panic{animation:pb-shake .38s linear infinite}
+.mascot-router.is-poke{animation:pb-recoil .5s ease-out}
+.mascot-router.is-think{animation:pb-sway 2.8s ease-in-out infinite}
+.mascot-router.is-dispatch{animation:pb-lean .9s ease-out}
+.mascot-router.is-sleep{animation:pb-doze 4.5s ease-in-out infinite}
+.mascot-worker{position:relative;height:138px;cursor:pointer;margin-right:-10px;transform-origin:50% 100%;animation:pb-breathe 4.2s ease-in-out infinite}
+.mascot-art{position:relative;height:100%}
+.mascot-art>img{position:absolute;left:0;bottom:0;height:100%;width:auto;opacity:0;transition:opacity 0s .2s;filter:drop-shadow(0 3px 5px rgba(31,30,29,.18))}
+.mascot-art>img.std{position:static;display:block}
+.mascot-art>img.on{opacity:1;z-index:1;transition:opacity .2s}
+.mascot-worker.working{animation:pb-work 1.5s ease-in-out infinite}
+.mascot-worker.waiting{animation:pb-ask 1.6s ease-in-out infinite}
+.mascot-worker.queued .mascot-art{opacity:.6;filter:grayscale(.5)}
+.mascot-worker.entering{animation:pb-enter .7s cubic-bezier(.2,.9,.3,1.2) both}
+.mascot-worker.leaving{animation:pb-leave 1.6s ease-in both;pointer-events:none}
+.mascot-worker.pinging .mascot-art{filter:drop-shadow(0 0 6px var(--accent))}
+.mascot-tag{position:absolute;left:50%;bottom:-4px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line2);border-radius:999px;font-size:10px;line-height:15px;padding:0 6px;color:var(--ink2);white-space:nowrap;font-family:var(--mono,ui-monospace,monospace)}
+.mascot-chip{display:flex;align-items:center;justify-content:center;width:64px;height:84px;margin-top:54px;border-radius:14px;background:var(--accent-soft);color:var(--accent-ink);font-size:12px;font-weight:600;border:1px solid var(--line2)}
+.mascot-mark{position:absolute;top:-6px;right:2px;min-width:22px;height:22px;border-radius:11px;background:var(--panel);border:1px solid var(--line2);display:flex;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:700;color:var(--ink2);box-shadow:0 1px 3px rgba(31,30,29,.12);padding:0 5px}
+.mascot-mark.ask{background:var(--accent);border-color:var(--accent);color:#fff;animation:pb-pop 1.1s ease-in-out infinite}
+.mascot-mark.typing i{width:4px;height:4px;border-radius:50%;background:var(--ink3);animation:pb-dot 1.1s ease-in-out infinite}
+.mascot-mark.typing i:nth-child(2){animation-delay:.18s}.mascot-mark.typing i:nth-child(3){animation-delay:.36s}
+.mascot-card{position:absolute;top:44%;left:50%;z-index:2;background:#FAF9F5;color:#1F1E1D;border:1px solid #D9D5C8;border-radius:4px;font-size:10px;line-height:16px;padding:0 5px;white-space:nowrap;box-shadow:0 2px 5px rgba(31,30,29,.2);pointer-events:none;font-family:var(--mono,ui-monospace,monospace)}
+.mascot-card.in{animation:pb-card-in 1.5s ease-out both}
+.mascot-card.out{animation:pb-card-out 1.4s ease-in both;font-weight:700;color:#5B7F4E}
+.mascot-card.ping{animation:pb-card-out 1.4s ease-in both}
+.mascot-bubble{position:absolute;bottom:calc(100% + 6px);right:6px;max-width:230px;width:max-content;background:var(--panel);color:var(--ink);border:1px solid var(--line2);border-radius:12px 12px 2px 12px;padding:6px 10px;font-size:12px;line-height:1.45;box-shadow:0 4px 14px rgba(31,30,29,.14);cursor:pointer;animation:pb-bubble .22s ease-out;z-index:3;overflow-wrap:anywhere}
+.mascot-bubble.alert{border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+.mascot-menu{position:absolute;bottom:60%;right:70%;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line2);border-radius:8px;padding:4px;box-shadow:0 6px 18px rgba(31,30,29,.18);z-index:4;cursor:default}
+.mascot-menu button{border:0;background:none;color:var(--ink);font-size:12px;padding:5px 12px;text-align:left;border-radius:5px;cursor:pointer;white-space:nowrap}
+.mascot-menu button:hover{background:var(--hover)}
+.side-switch{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--ink2);padding:8px 8px 0;cursor:pointer}
+.mascot-more{align-self:center;font-size:12px;color:var(--ink3);background:var(--panel);border:1px solid var(--line2);border-radius:999px;padding:1px 7px;margin-right:4px}
+.mascot-demo{position:absolute;bottom:calc(100% + 44px);right:0;white-space:nowrap;font-size:12px;background:var(--ink);color:var(--bg);border-radius:999px;padding:3px 6px 3px 12px}
+.mascot-demo button{border:0;background:var(--accent);color:#fff;border-radius:999px;font-size:11px;padding:1px 8px;margin-left:6px;cursor:pointer}
+.mascot-mini{position:relative;width:52px;height:52px;border-radius:50%;border:1px solid var(--line2);background:var(--panel);padding:1px;cursor:pointer;box-shadow:0 3px 10px rgba(31,30,29,.16)}
+.mascot-mini img{width:48px;height:48px;border-radius:50%;display:block}
+.mascot-mini .badge{position:absolute;top:-4px;right:-4px;background:var(--accent);color:#fff;border-radius:999px;font-size:11px;line-height:18px;min-width:18px;padding:0 5px;font-weight:600}
+.mascot-mini .dot{position:absolute;top:0;right:0;width:10px;height:10px;border-radius:50%;background:var(--ok);border:2px solid var(--panel);animation:pb-pop 1.4s ease-in-out infinite}
+@keyframes pb-breathe{0%,100%{transform:scaleY(1)}50%{transform:scaleY(1.012) translateY(-1px)}}
+@keyframes pb-hop{0%,100%{transform:translateY(0)}45%{transform:translateY(-9px)}60%{transform:translateY(-7px)}}
+@keyframes pb-shake{0%,100%{transform:translateX(0) rotate(0)}25%{transform:translateX(-3px) rotate(-1.5deg)}75%{transform:translateX(3px) rotate(1.5deg)}}
+@keyframes pb-recoil{0%{transform:translateX(0) rotate(0)}30%{transform:translateX(10px) rotate(7deg)}100%{transform:translateX(0) rotate(0)}}
+@keyframes pb-stretch{0%,100%{transform:scaleY(1)}40%,70%{transform:scaleY(1.04)}}
+@keyframes pb-peek{0%,100%{transform:translateX(0)}50%{transform:translateX(-5px) rotate(-2deg)}}
+@keyframes pb-sway{0%,100%{transform:rotate(-1.5deg)}50%{transform:rotate(1.5deg)}}
+@keyframes pb-lean{0%{transform:rotate(0)}35%{transform:translateX(-6px) rotate(-5deg)}100%{transform:rotate(0)}}
+@keyframes pb-doze{0%,100%{transform:rotate(0)}50%{transform:rotate(3deg) translateY(1px)}}
+@keyframes pb-work{0%,100%{transform:translateY(0) rotate(0)}30%{transform:translateY(-2px) rotate(-.8deg)}65%{transform:translateY(0) rotate(.8deg)}}
+@keyframes pb-ask{0%,100%{transform:rotate(0)}50%{transform:rotate(4deg) translateX(3px)}}
+@keyframes pb-enter{0%{opacity:0;transform:translate(70px,18px) scale(.6)}100%{opacity:1;transform:translate(0,0) scale(1)}}
+@keyframes pb-leave{0%,45%{opacity:1;transform:translate(0,0)}100%{opacity:0;transform:translate(-30px,14px) scale(.85)}}
+@keyframes pb-card-in{0%{opacity:0;transform:translate(90px,-14px) rotate(8deg) scale(.7)}25%{opacity:1}75%{opacity:1;transform:translate(-50%,0) rotate(0) scale(1)}100%{opacity:0;transform:translate(-50%,6px) scale(.9)}}
+@keyframes pb-card-out{0%{opacity:0;transform:translate(-50%,0) scale(.8)}20%{opacity:1}80%{opacity:1;transform:translate(95px,-18px) rotate(-8deg)}100%{opacity:0;transform:translate(110px,-22px) scale(.7)}}
+@keyframes pb-pop{0%,100%{transform:scale(1)}50%{transform:scale(1.18)}}
+@keyframes pb-dot{0%,100%{opacity:.3;transform:translateY(0)}40%{opacity:1;transform:translateY(-2px)}}
+@keyframes pb-bubble{0%{opacity:0;transform:translateY(6px) scale(.95)}100%{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.mascot *,.mascot-router,.mascot-worker{animation:none!important;transition:none!important}}
+@media print{.mascot{display:none}}
 </style>
 </head>
 <body>

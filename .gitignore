@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 state.smoke/
 .DS_Store
+
+# worker 立绘各人自备，不进仓库（见 person_bot/web/mascot/CREDITS.md）
+person_bot/web/mascot/worker-*.webp

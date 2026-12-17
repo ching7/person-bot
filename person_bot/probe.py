@@ -50,6 +50,15 @@ def _gcode(out: str) -> tuple[bool, str]:
     return ok, "已登录 gitee.example.com" if ok else out.strip()[:80]
 
 
+def _lark_user(out: str) -> tuple[bool, str]:
+    try:
+        d = json.loads(out)
+    except json.JSONDecodeError:
+        return False, out.strip()[:80]
+    name = (d.get("data") or {}).get("name")
+    return bool(d.get("code") == 0 and name), f"本人：{name}" if name else str(d.get("msg") or "本人身份不可用")[:80]
+
+
 def _tmux(out: str) -> tuple[bool, str]:
     return True, f"pb 会话 {sum(1 for l in out.splitlines() if l.startswith('pb-'))} 个"
 
@@ -61,6 +70,7 @@ def _work_prompt() -> tuple[str, str]:
 
 
 # 用途 · 可执行文件 · 版本参数 · 身份检查参数与解析（解析返回 (通过, 说明)；退出码非 0 也算不通过）
+# pre：固定排在最前面的参数（由解释器执行的脚本），脚本不存在算未安装
 # work：真跑一个回合。列表 = 非交互命令（{prompt} 处换成提示词）；"tmux" = 按 worker 的真实路径在 tmux 里起 TUI
 PROBES: dict[str, dict] = {
     "claude": {"use": "router 与 worker", "bin": "~/.local/bin/claude", "version": ["--version"],
@@ -76,12 +86,16 @@ PROBES: dict[str, dict] = {
     "dsh": {"use": "worker（dsh-TUI）", "bin": "/opt/homebrew/bin/dst", "version": ["--version"], "work": "tmux"},
     "tmux": {"use": "worker 会话", "bin": "/opt/homebrew/bin/tmux", "version": ["-V"], "identity": ["ls"],
              "parse": _tmux, "identity_rc_ok": True},
-    "lark-cli": {"use": "本人身份读飞书文档", "bin": "/usr/local/bin/lark-cli", "version": ["--version"]},
+    "lark-cli": {"use": "本人身份读飞书文档", "bin": "/usr/local/bin/lark-cli", "version": ["--version"],
+                 "identity": ["api", "GET", "/open-apis/authen/v1/user_info"], "parse": _lark_user},
     "larkbot": {"use": "bot 身份收发消息", "bin": "~/.local/bin/larkbot", "version": None,
                 "identity": ["api", "GET", "/open-apis/bot/v3/info"], "parse": _larkbot},
     "gcode": {"use": "Gitee（gitee.example.com）", "bin": "~/.local/bin/gcode", "version": ["version"],
               "identity": ["auth", "status"], "parse": _gcode},
     "git": {"use": "代码与影子仓库", "bin": "/usr/bin/git", "version": ["--version"]},
+    "ssh": {"use": "登录可访问的环境", "bin": "/usr/bin/ssh", "version": ["-V"]},
+    "python3": {"use": "worker 跑脚本", "bin": "/opt/homebrew/bin/python3", "version": ["--version"]},
+    "node": {"use": "worker 跑脚本", "bin": "/opt/homebrew/bin/node", "version": ["--version"]},
 }
 
 
@@ -208,12 +222,15 @@ def probe(name: str, run: Callable = subprocess.run, spec: dict | None = None, t
     path = str(Path(spec["bin"]).expanduser())
     r = {"name": name, "use": spec["use"], "path": path, "version": None, "identity": None, "work": None,
          "latency_s": None, "probe_model": None, "status": "ok", "detail": None}
-    if not Path(path).exists():
+    pre = [str(Path(a).expanduser()) for a in spec.get("pre") or ()]
+    if pre:
+        r["path"] = pre[0]
+    if not all(Path(f).exists() for f in (path, *pre)):
         return {**r, "status": "missing", "detail": "找不到可执行文件"}
     env = {k: v for k, v in os.environ.items() if k not in PROXY_VARS}
 
     def call(args: list[str]):
-        p = run([path, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT_S, env=env)
+        p = run([path, *pre, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT_S, env=env)
         return p.returncode, _clean(p.stdout) or _clean(p.stderr)
     try:
         if spec.get("version"):
@@ -222,8 +239,11 @@ def probe(name: str, run: Callable = subprocess.run, spec: dict | None = None, t
             if rc != 0:
                 return {**r, "status": "error", "detail": out[:120]}
         if spec.get("identity"):
-            rc, out = call(spec["identity"])
-            ok, text = spec["parse"](out)
+            try:
+                rc, out = call(spec["identity"])
+                ok, text = spec["parse"](out)
+            except subprocess.TimeoutExpired:   # 装着、只是连不上对端（不在公司网络等）：算身份异常，不交给自动修复
+                rc, ok, text = 1, False, f"身份检查 {TIMEOUT_S} 秒无响应"
             r["identity"] = text
             if not ok or (rc != 0 and not spec.get("identity_rc_ok")):
                 r["status"] = "warn"

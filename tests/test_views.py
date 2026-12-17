@@ -64,6 +64,22 @@ def test_home_pending_review_and_kpis(env):
     assert h["health"]["state"] == "ok" and h["policy_version"] == 2
 
 
+def test_home_lists_active_tickets_and_evaluating_for_mascot(env):
+    """右下角立绘要的数据：router 正在研判几批、哪些工单在进行（哪种 CLI、什么阶段）。"""
+    t = trig("om_e", actor=ME, addressed=Addressed.mention_bot, chat="oc_g", thread="oc_g:om_e", at=NOW - 50)
+    env.intake.receive(t, now=NOW - 50)
+    env.evals.start_ready(NOW - 49)
+    h = env.views.home()
+    assert h["evaluating"] == 1 and h["active"] == []
+    tid = accept(env)
+    h = env.views.home()
+    [a] = h["active"]
+    assert a == {"id": tid, "short": "T-0001", "title": "查客户", "cli": "claude", "worker": "qa", "stage": a["stage"]}
+    assert a["stage"] in ("working", "queued")
+    env.tickets.report(tid, Report(ReportState.ready, "好了", NOW - 100), NOW - 100)
+    assert env.views.home()["active"] == []   # 交差后不再算进行中
+
+
 def test_home_unavailable_card_and_dismiss(env):
     t = trig("om_u", actor=ME, addressed=Addressed.mention_bot, chat="oc_g", thread="oc_g:om_u", at=NOW - 50)
     env.intake.receive(t, now=NOW - 50)
