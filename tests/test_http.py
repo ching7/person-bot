@@ -260,3 +260,30 @@ def test_codex_tool_hook_is_a_heartbeat(env):
     env.hooks.handle("codex-tool", {"token": "tok-1", "payload": {"tool_name": "shell"}})
     with env.store.tx() as tx:
         assert env.tickets.load(tx, t.id).assignments[-1].active_at == 160.0
+
+
+@pytest.mark.parametrize("cmd", ["read", "ack", "report", "handback"])
+def test_worker_cannot_target_foreign_message(env, cmd):
+    from tests.conftest import trig
+    running(env)
+    other = trig("other", actor="ou_w", chat="oc_private")
+    with env.store.tx() as tx:
+        tx.put("trigger", other.id, other.to_json(), at=other.at)
+    body = dict(id=other.id, trigger_id=other.id, reply_to=other.id, state="progress", text="x", summary="x")
+    assert env.pb.handle(cmd, "tok-1", body)[0] == 403
+    assert env.pb.handle("read", "tok-1", {"id": other.threads[0]})[0] == 403
+    with env.store.tx() as tx:
+        assert tx.get("disposition", other.id) is None
+        assert not (tx.get("thread", other.threads[0]) or {}).get("pending")
+
+
+def test_worker_context_is_read_only(env):
+    from tests.conftest import trig
+    t = running(env)
+    ctx = trig("ctx", actor="not-allowed", thread=t.subscriptions[0])
+    with env.store.tx() as tx:
+        tx.put("trigger", ctx.id, ctx.to_json(), at=ctx.at)
+        env.tickets.deliver(tx, t.id, ctx, False, now=200)
+    assert env.pb.handle("read", "tok-1", {"id": ctx.id})[0] == 200
+    assert env.pb.handle("ack", "tok-1", {"trigger_id": ctx.id, "text": "x"})[0] == 403
+    assert env.pb.handle("handback", "tok-1", {"trigger_id": ctx.id})[0] == 403

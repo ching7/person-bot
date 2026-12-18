@@ -10,11 +10,12 @@ from .config import ConfigStore
 from .gate import admit
 from .ids import key
 from .model import ActorKind, Addressed, Strength, Trigger
-from .store import Store, Tx
+from .store import Store, Tx, is_paused
 
 TEXT_KEEP_S = 7 * 86400
 DENY_NOTICE_GAP_S = 6 * 3600   # 同一人在同一群被拦，6 小时内只提示一次
 DENY_NOTICE_FRESH_S = 600      # 重启补收的旧消息不提示
+RECEIPT_FRESH_S = 600          # 重启补收的旧消息不补发「正在处理」卡片
 DENY_RECENT_KEEP_S = 86400     # 被拦的 @ 记录保留一天，供 pb grant 找「刚才的人」
 
 
@@ -77,11 +78,30 @@ class Intake:
                 tx.kv_set("stats-duplicates", (tx.kv_get("stats-duplicates") or 0) + 1)  # 后台「重复推送已去重」
                 return "duplicate"
             result, reason, ticket_ids = self._route(tx, trigger, config, now)
+            self._receipt(tx, trigger, result, config, now)
             tx.put("disposition", trigger.id,
                    {"trigger_id": trigger.id, "result": result, "reason": reason, "ticket_ids": ticket_ids, "at": now})
             return result
 
     def _route(self, tx: Tx, trigger: Trigger, config, now: float) -> tuple[str, str, list[str]]:
+        if trigger.addressed == Addressed.bot_added:
+            # LiveFeed 已经登记群信息。进群不投递给旧工单，也不发回执或创建新工单。
+            strength, reason = admit(trigger, config)
+            return strength.value, reason, []
+        # 只接受真实本人私聊。不能让同一句「1」或「同意」按分支顺序碰巧批准一项操作。
+        if (trigger.source == "feishu" and trigger.actor_kind == ActorKind.person and
+                trigger.chat_type == "p2p" and trigger.actor == config.owner_open_id):
+            said = (trigger.text or "").strip().rstrip("。.!！，,")
+            if OWNER_YES.fullmatch(said) or OWNER_NO.fullmatch(said):
+                repo = tx.kv_get(f"repo-choice:{trigger.actor}") or {}
+                todos = self._dm_todos(tx)
+                selecting = repo and not repo.get("resolved_at") and parse_repo_choice(said, repo["candidates"])
+                repairing = self.repairs and said in ("同意", "拒绝") and any(
+                    x.get("dm") and x["state"] == "pending" for x in tx.kv_get("cli-repairs") or [])
+                if todos and (selecting or repairing):
+                    self._tell_owner(tx, todos[-1]["ticket_id"], trigger,
+                                     "这条回复可能对应多项操作。请在后台「待处理」里选择具体事项。", now)
+                    return "ambiguous", "本人回复对应多项操作", []
         # 0. 林晓私聊回复选仓库（编号 / 候选 / 不涉及代码 / 放弃）；不匹配就照常处理
         chosen = self._repo_choice(tx, trigger, config, now)
         if chosen is not None:
@@ -106,7 +126,7 @@ class Intake:
                     self.tickets.deliver(tx, t.id, trigger, person_allowed, now)
                     delivered.append(t.id)
 
-        if person_allowed and trigger.addressed != Addressed.bot_added:
+        if person_allowed:
             if delivered:
                 return "delivered", "工单话题上的后续消息", delivered
             # 2. 恢复已结束（非人工停止）的工单
@@ -120,6 +140,8 @@ class Intake:
                         # 群里没 @ bot：可能只是引用 bot 的结果对同事说话，是不是追问交 router 判断
                         queue_on_thread(tx, trigger.threads[0], [trigger.id])
                         return "queued", "已结束工单话题上未 @ bot 的消息，研判是否接续", []
+                    if is_paused(tx):
+                        return self._defer(tx, t.id, trigger)
                     if self.tickets.resume_or_reject(tx, t.id, trigger, now):
                         return "resumed", "恢复已结束工单", [t.id]
                     break
@@ -139,6 +161,8 @@ class Intake:
             if trigger.chat_type == "p2p":
                 t = self.tickets.dm_continuation(tx, trigger.chat_id, trigger.actor, now, config.dm_window_s)
                 if t is not None and getattr(t, "state", "open") == "ended":
+                    if is_paused(tx):
+                        return self._defer(tx, t.id, trigger)
                     if self.tickets.resume_or_reject(tx, t.id, trigger, now):
                         self.tickets.subscribe(tx, t.id, trigger.threads[0])
                         return "resumed", "私聊接续并恢复工单", [t.id]
@@ -150,13 +174,29 @@ class Intake:
         # 4. 准入
         strength, reason = admit(trigger, config)
         if strength == Strength.explicit:
-            if trigger.addressed == Addressed.bot_added and not self.summary_first_join(tx, trigger.chat_id):
-                return "filtered", "已进过该群", delivered
             queue_on_thread(tx, trigger.threads[0], [trigger.id])
             return "queued", reason, delivered
         if strength == Strength.filtered and not person_allowed:
             self._deny_notice(tx, trigger, config, now)
         return strength.value, reason, delivered
+
+    @staticmethod
+    def _defer(tx: Tx, ticket_id: str, trigger: Trigger) -> tuple[str, str, list[str]]:
+        pause = tx.kv_get("paused")
+        pause.setdefault("followups", []).append([ticket_id, trigger.id])
+        tx.kv_set("paused", pause)
+        return "deferred", "恢复处理时复核接续权限", [ticket_id]
+
+    def _receipt(self, tx: Tx, trigger: Trigger, result: str, config, now: float) -> None:
+        """白名单的人明确找 bot（@ 或私聊）、消息要先过 router 研判：先回一张「正在处理」卡片，
+        不让对方干等研判那几秒。router 没接单时卡片会改成一句说明（Cards.dismiss）。"""
+        cards = getattr(self.tickets, "cards", None)
+        if (cards is None or result != "queued" or trigger.source != "feishu"
+                or trigger.actor_kind != ActorKind.person or not config.is_whitelisted(trigger.actor)
+                or trigger.addressed not in (Addressed.mention_bot, Addressed.direct)
+                or now - trigger.at > RECEIPT_FRESH_S):
+            return
+        cards.receipt(tx, trigger, now)
 
     def _deny_notice(self, tx: Tx, trigger: Trigger, config, now: float) -> None:
         """群里没有权限的人 @ bot：@ 他说明情况，同时 @ 林晓去加白名单。"""
@@ -183,7 +223,8 @@ class Intake:
 
     def _repo_choice(self, tx: Tx, trigger: Trigger, config, now: float) -> tuple[str, str, list[str]] | None:
         owner = config.owner_open_id
-        if trigger.chat_type != "p2p" or trigger.actor != owner:
+        if (trigger.source != "feishu" or trigger.actor_kind != ActorKind.person
+                or trigger.chat_type != "p2p" or trigger.actor != owner):
             return None
         rk = f"repo-choice:{owner}"
         pending = tx.kv_get(rk)
@@ -194,7 +235,8 @@ class Intake:
             t = self.tickets.load(tx, tid)
             still_waiting = t.state == "open" and t.waiting == "choose_repo"
         except KeyError:
-            still_waiting = False
+            tx.kv_set(rk, None)
+            return None
         resolved_at = pending.get("resolved_at")
         if not still_waiting and (resolved_at is None or now - resolved_at > config.dm_window_s):
             tx.kv_set(rk, None)   # 已处理且过了窗口（或工单已不在等）：记录作废，照常处理
@@ -202,6 +244,8 @@ class Intake:
         choice = parse_repo_choice(trigger.text or "", pending["candidates"])
         if choice is None:
             return None
+        if trigger.at < pending.get("at", t.created_at):
+            return "filtered", "消息早于选仓库请求", []
         if not still_waiting:      # 后台刚处理过：窗口内回一句
             tx.kv_set(rk, None)
             self._tell_owner(tx, tid, trigger, "已在后台处理", now)
@@ -215,13 +259,24 @@ class Intake:
         self._tell_owner(tx, tid, trigger, chosen_text(choice), now)
         return "repo-choice", "私聊选仓库", [tid]
 
+    def _dm_todos(self, tx: Tx) -> list[dict]:
+        """私聊只处理确实会发到本人私聊的待办，演练场的待办单独留在后台。"""
+        if not hasattr(self.tickets, "open_owner_todos"):
+            return []
+        pending = []
+        for todo in self.tickets.open_owner_todos(tx):
+            ticket = tx.get("ticket", todo["ticket_id"])
+            if ticket and not any(c.startswith("web:") for c in ticket.get("channels", [])):
+                pending.append(todo)
+        return pending
+
     def _owner_todo_reply(self, tx: Tx, trigger: Trigger, config, now: float) -> tuple[str, str, list[str]] | None:
         """林晓私聊回「1 / 2」、选项原文，或「确认 / 同意 / 放行」「不发 / 拒绝」这类话：对本人待办二选一。
-        可带工单号（「1 T-0045」），不带时处理最近的一条。没有待办、或说的不是这类话时照常处理这条消息。"""
-        if trigger.chat_type != "p2p" or trigger.actor != config.owner_open_id:
+        多项待办可带工单号（「1 T-0045」）。没有待办、或说的不是这类话时照常处理这条消息。"""
+        if (trigger.source != "feishu" or trigger.actor_kind != ActorKind.person
+                or trigger.chat_type != "p2p" or trigger.actor != config.owner_open_id):
             return None
-        finish = getattr(self.tickets, "finish_owner_todo", None)
-        pending = self.tickets.open_owner_todos(tx) if finish else []
+        pending = self._dm_todos(tx)
         if not pending:
             return None
         text = (trigger.text or "").strip()
@@ -241,7 +296,13 @@ class Intake:
                       else 1 if said == options[1] or OWNER_NO.fullmatch(said) else None)
             if choice is None:
                 return None
-            hit = finish(tx, now, "dm", todo_id=target["id"], choice=choice)
+            if trigger.at < target["at"]:
+                return "filtered", "消息早于本人待办", []
+            if sum(label is None or x["short"] == label for x in pending) != 1:
+                self._tell_owner(tx, target["ticket_id"], trigger,
+                                 "有多条待办，请带上工单号回复。同一工单有多条时，请在后台「待处理」里选择。", now)
+                return "ambiguous", "本人回复没有唯一待办", []
+            hit = self.tickets.finish_owner_todo(tx, now, "dm", todo_id=target["id"], choice=choice)
             rest = [x["short"] for x in pending if x["id"] != target["id"]]
             reply = f"{target['short']} 已按「{options[choice]}」处理。"
             if rest:
@@ -255,13 +316,6 @@ class Intake:
         self.tickets.outbox.queue(tx, key=key("notice", "repo-choice", trigger.id), ticket_id=ticket_id, worker=None,
                                   channel=f"user:{trigger.actor}", purpose="notice", text=text, reply_to=None,
                                   now=now, limit=max(len(text), 100))
-
-    def summary_first_join(self, tx: Tx, chat_id: str) -> bool:
-        k = f"summary-joined:{chat_id}"
-        if tx.kv_get(k):
-            return False
-        tx.kv_set(k, True)
-        return True
 
     def purge_text(self, now: float, keep_s: int = TEXT_KEEP_S) -> int:
         n = 0

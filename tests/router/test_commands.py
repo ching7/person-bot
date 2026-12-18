@@ -177,3 +177,16 @@ def test_pb_repos_no_keyword_is_usage_error():
         srv.close()
     assert r.returncode == 2 and "用法：pb repos" in r.stderr
     assert not connected
+
+
+def test_router_cannot_claim_human_directory_selection(env):
+    from person_bot.intake import queue_on_thread
+    from tests.conftest import trig
+    tr = trig("not-manual", actor="ou_w")
+    with env.store.tx() as tx:
+        tx.put("trigger", tr.id, tr.to_json(), at=1.0)
+        queue_on_thread(tx, tr.threads[0], [tr.id])
+    [batch] = env.evals.start_ready(100)
+    code, data = env.pb.handle("route", "router-tok", {"eval_id": batch.eval_id, "items": [
+        {"trigger_id": tr.id, "kind": "accept", "worker": "qa", "title": "问答", "by_person": True, "directory": "/not-real"}]})
+    assert code == 200 and data["results"][0]["ok"] and "directory" in data["results"][0]["ignored"]

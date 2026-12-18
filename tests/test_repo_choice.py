@@ -93,7 +93,7 @@ def test_choose_repo_sends_owner_dm(env):
                            "1. ns/a\n2. ns/b\n"
                            "回复「不涉及代码」改为问答处理，回复「放弃」不处理。也可以在后台「待处理」里选。")
     with env.store.tx() as tx:
-        assert tx.kv_get(f"repo-choice:{OWNER_OPEN_ID}") == {"ticket_id": t.id, "candidates": ["ns/a", "ns/b"]}
+        assert tx.kv_get(f"repo-choice:{OWNER_OPEN_ID}") == {"ticket_id": t.id, "candidates": ["ns/a", "ns/b"], "at": 1.0}
 
 
 def test_latest_waiting_ticket_wins_dm(env):
@@ -280,3 +280,21 @@ def test_dm_choice_confirms_to_owner(env):
     dm(env, "放弃", msg="om_d3")
     assert notices(env) == ["已选 ns/b，开始处理", "已改为问答处理", "已放弃"]
     assert all(r["channel"] == DM for r in outbox(env) if r["purpose"] == "notice")
+
+
+def test_old_numeric_reply_does_not_choose_a_new_repository(env):
+    ticket = waiting(env, now=30)
+    assert dm(env, "1", now=12)[0] == "filtered"
+    assert load(env, ticket.id).waiting == "choose_repo"
+
+
+def test_number_ambiguous_between_file_and_repo_requires_specific_choice(env):
+    ticket = waiting(env, now=30)
+    with env.store.tx() as tx:
+        env.tickets.add_owner_todo(tx, ticket, "确认文件", 31, options=("发", "不发"),
+                                    action={"type":"file","path":"/tmp/test"})
+    assert dm(env, "1", now=32)[0] == "ambiguous"
+    assert load(env, ticket.id).waiting == "choose_repo"
+    with env.store.tx() as tx:
+        assert not tx.kv_get("file-releases")
+        assert len(env.tickets.open_owner_todos(tx)) == 1

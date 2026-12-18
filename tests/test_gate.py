@@ -13,8 +13,8 @@ def test_bot_message_is_context():
     assert admit(t(kind=ActorKind.bot), CFG)[0] == Strength.context
 
 
-def test_bot_added_by_owner_is_explicit():
-    assert admit(t(actor=OWNER_OPEN_ID, addressed=Addressed.bot_added), CFG)[0] == Strength.explicit
+def test_bot_added_by_owner_is_filtered():
+    assert admit(t(actor=OWNER_OPEN_ID, addressed=Addressed.bot_added), CFG)[0] == Strength.filtered
 
 
 def test_bot_added_by_other_is_filtered():
@@ -45,4 +45,4 @@ def test_group_receive_off_filters_new_requests():
     from person_bot.config import GroupSetting
     cfg = Config(whitelist=CFG.whitelist, groups=(GroupSetting("c", receive="off"),))
     assert admit(t(), cfg) == (Strength.filtered, "该群已关闭接收")
-    assert admit(t(actor=OWNER_OPEN_ID, addressed=Addressed.bot_added), cfg)[0] == Strength.explicit  # 进群不受影响
+    assert admit(t(actor=OWNER_OPEN_ID, addressed=Addressed.bot_added), cfg)[0] == Strength.filtered

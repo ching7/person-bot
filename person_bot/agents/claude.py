@@ -3,9 +3,32 @@ from __future__ import annotations
 import json
 import shlex
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 from .base import CliAdapter, read_texts
+
+
+def last_auth_failure(transcript: str | None, session_id: str | None, since: float, now: float) -> bool:
+    """只认当前主会话末尾明确的认证失败。旧错误、屏幕文字、工具结果都不能结束新回合。"""
+    if not transcript or not session_id or since <= 0 or now - since < 5:
+        return False
+    try:
+        with Path(transcript).open("rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - 65536))
+            tail = f.read(65537)
+        if len(tail) != min(size, 65536) or not tail.endswith(b"\n"):  # 正在写入，下一轮再核对
+            return False
+        row = json.loads(tail.splitlines()[-1])
+        if not (isinstance(row, dict) and row.get("type") == "assistant" and not row.get("isSidechain")
+                and row.get("sessionId") == session_id and row.get("isApiErrorMessage") is True
+                and row.get("error") == "authentication_failed"):
+            return False
+        at = datetime.fromisoformat(row.get("timestamp"))
+        return at.tzinfo is not None and since <= at.timestamp() <= now - 5
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        return False
 
 
 class ClaudeAdapter(CliAdapter):
@@ -33,6 +56,7 @@ class ClaudeAdapter(CliAdapter):
         hooks["PreToolUse"] = [{"matcher": "Read|Grep|Glob|Bash|WebSearch|WebFetch|Edit|Write|Agent",
                                 "hooks": [{"type": "command", "command": f"{q} hook claude-tool"}]}]
         if guard:
+            hooks["StopFailure"] = hook("claude-failure")
             hooks["PreToolUse"] = [{"matcher": "Bash", "hooks": [{"type": "command", "command": f"{q} guard"}]}]
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"hooks": hooks}, ensure_ascii=False, indent=2))

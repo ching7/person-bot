@@ -318,6 +318,14 @@ class Executor:
                        session=session, cli=t.cli, cli_session=cli_session, cli_alive=True, token=token, pool=pool,
                        workdir=str(workdir), turn_started_at=now)
         with self.store.tx() as tx:
+            current = self.tickets.load(tx, t.id)
+            if current.state != TicketState.open or current.stopped_by_person:
+                return FAILED
+            # 心跳、窗格存活标记可以在准备期间变化，只核对指派身份和执行阶段。
+            latest = current.assignments[-1] if current.assignments else None
+            if (is_paused(tx) or current.waiting or current.directory != t.directory or current.cli != t.cli
+                    or (latest and (latest.id, latest.state)) != (prev and (prev.id, prev.state))):
+                return BUSY
             self.tickets.assignment_started(tx, t.id, a)
         # 启动期间 SessionStart/UserPromptSubmit 就可能到达，先登记 token，避免丢掉主会话身份。
         try:
@@ -325,8 +333,10 @@ class Executor:
         except Exception:
             # 预登记不代表启动成功；失败仍走原有重试，不能再被存活检查补成 waiting。
             with self.store.tx() as tx:
-                self.tickets.assignment_update(tx, t.id, state=AssignmentState.pending,
-                                               cli_alive=False, turn_ended_at=now)
+                current = self.tickets.load(tx, t.id)
+                if current.state == TicketState.open and current.assignments[-1].id == a.id:
+                    self.tickets.assignment_update(tx, t.id, state=AssignmentState.pending,
+                                                   cli_alive=False, turn_ended_at=now)
             raise
         if launched.trusted and not resume:
             self._redeliver_source(t, now)
@@ -415,7 +425,7 @@ class Executor:
     def _delivery(self, e: Effect, now: float) -> None:
         t = self._load(e.payload["ticket_id"])
         inp = next((i for i in t.inputs if i.id == e.payload["input_id"]), None)
-        if t.state == TicketState.ended or inp is None or inp.read:
+        if t.state == TicketState.ended or inp is None or inp.read or inp.handed_back:
             self.effects.done(e)
             return
         a = t.assignments[-1] if t.assignments else None
@@ -440,11 +450,9 @@ class Executor:
         with self.store.tx() as tx:
             pastes = tx.kv_get(f"pastes:{inp.id}") or 0
             if pastes >= MAX_PASTES:
-                problems = tx.kv_get(f"delivery-problem:{t.id}") or []
-                tx.kv_set(f"delivery-problem:{t.id}", problems + [inp.id])
+                self.effects.block_delivery(tx, e, f"粘贴 {pastes} 次仍未确认，等待人工重试")
         if pastes >= MAX_PASTES:
             log.error("工单 %s 的输入 %s 粘贴 %s 次仍未确认送达，停止重投", t.id, inp.id, pastes)
-            self.effects.done(e)
             return
         if inp.id == key("input", t.id, "trigger", t.mandate.trigger_id):  # 首条消息：用完整格式（含工单标题）
             with self.store.tx() as tx:
@@ -452,6 +460,15 @@ class Executor:
             text = self._task_text(t, trigger)
         else:
             text = f"[input:{inp.id}] {self._input_text(inp)}"
+        with self.store.tx() as tx:
+            current = self.tickets.load(tx, t.id)
+            if (current.state != TicketState.open or current.assignments[-1].id != a.id
+                    or not any(i.id == inp.id and not i.read and not i.handed_back for i in current.inputs)):
+                self.effects.done(e)
+                return
+            if is_paused(tx):
+                self.effects.later(e, now)
+                return
         self.tmux.paste(a.session, text)
         with self.store.tx() as tx:
             tx.kv_set(f"pastes:{inp.id}", pastes + 1)
@@ -501,6 +518,9 @@ class Executor:
     def _cancel(self, e: Effect, now: float) -> None:
         t = self._load(e.payload["ticket_id"])
         a = t.assignments[-1] if t.assignments else None
+        if a and e.payload.get("assignment_id", a.id) != a.id:
+            self.effects.done(e)
+            return
         done = a is None or not self.tmux.has(a.session) or not self.tmux.pane_alive(a.session)
         if not done and e.payload.get("graceful"):
             with self.store.tx() as tx:

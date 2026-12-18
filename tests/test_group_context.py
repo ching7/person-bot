@@ -310,3 +310,134 @@ def test_receive_off_still_delivers_to_existing_ticket_thread(env):
     reply = trig("reply", chat="oc_g", at=200, thread=source.threads[0], addressed=Addressed.mention_bot)
     assert env.intake.receive(reply, now=200) == "delivered"
     assert env.intake.receive(trig("new", chat="oc_g", at=201, addressed=Addressed.mention_bot), now=201) == "filtered"
+
+
+def card_of(env, trigger):
+    with env.store.tx() as tx:
+        return env.cards.get(tx, trigger.id)
+
+
+def test_followup_to_bot_opens_card_before_worker_runs(env):
+    """追问一进工单就先发「正在处理」卡片，不等 worker 自己 ack（否则对方要空等一两分钟）。"""
+    t, _ = task(env)
+    follow = save_trigger(env, "follow", chat="oc_g", at=130, addressed=Addressed.mention_bot)
+    with env.store.tx() as tx:
+        env.tickets.attach(tx, t.id, follow.id, 131)
+    row = card_of(env, follow)
+    assert row is not None and row["phase"] == "running" and row["ack"] == "" and row["ticket_id"] == t.id
+    assert env.tickets.ack(t.id, follow.id, "在看新截图", 140)  # worker 的 ack 补在同一张卡片上
+    assert card_of(env, follow)["ack"] == "在看新截图"
+
+
+def test_followup_resuming_ended_ticket_opens_card(env):
+    t, _ = task(env)
+    follow = save_trigger(env, "follow", chat="oc_g", at=130, addressed=Addressed.mention_bot)
+    with env.store.tx() as tx:
+        env.tickets.end(tx, t.id, "completed", 120)
+        assert env.tickets.resume_or_reject(tx, t.id, follow, 131)
+    assert card_of(env, follow)["phase"] == "running"
+
+
+def test_thread_chatter_not_addressed_to_bot_opens_no_card(env):
+    """没 @ bot 的话题内消息、白名单外的人的消息只作上下文，worker 可能不回，不能挂一张空卡片。"""
+    t, _ = task(env)
+    plain = save_trigger(env, "plain", chat="oc_g", at=130)
+    outsider = save_trigger(env, "outsider", actor="ou_w", chat="oc_g", at=131, addressed=Addressed.mention_bot)
+    with env.store.tx() as tx:
+        env.tickets.deliver(tx, t.id, plain, True, 132)
+        env.tickets.deliver(tx, t.id, outsider, False, 133)
+    assert card_of(env, plain) is None and card_of(env, outsider) is None
+
+
+def received(env, msg, now=200.0, **kw):
+    """真实收件：返回 trigger 和它所在研判批次的 eval_id。"""
+    kw.setdefault("addressed", Addressed.mention_bot)
+    t = trig(msg, chat="oc_new", at=now - 1, **kw)
+    result = env.intake.receive(t, now)
+    batches = env.evals.start_ready(now) if result == "queued" else []
+    return t, result, (batches[0].eval_id if batches else None)
+
+
+def test_message_to_bot_gets_card_before_router_decides(env):
+    t, result, _ = received(env, "new")
+    row = card_of(env, t)
+    assert result == "queued"
+    assert row["phase"] == "running" and row["ticket_id"] is None and row["started_at"] == 200.0
+    with env.store.tx() as tx:
+        assert tx.select("effect", "kind='card'")  # 已排队推送，不等 router
+
+
+def test_accept_turns_receipt_card_into_ticket_card(env):
+    t, _, eval_id = received(env, "new")
+    out = env.evals.decide(eval_id, [{"trigger_id": t.id, "kind": "accept", "worker": "qa", "title": "查一下",
+                                      "ack": "在查", "category": "其他"}], 207.0)
+    row = card_of(env, t)
+    assert out[0]["ok"] and row["ticket_id"] == out[0]["ticket_id"] and row["worker"] == "qa"
+    assert row["phase"] == "running" and row["ack"] == "在查"
+    assert row["started_at"] == 200.0  # 用时从收到消息算起，不从接单算起
+
+
+def test_ignore_turns_receipt_card_into_friendly_notice(env):
+    from person_bot.feishu.card import DISMISS_TEXT, render
+    t, _, eval_id = received(env, "new")
+    assert env.evals.decide(eval_id, [{"trigger_id": t.id, "kind": "ignore", "reason": "闲聊"}], 207.0)[0]["ok"]
+    row = card_of(env, t)
+    title, body = DISMISS_TEXT["ignored"]
+    assert row["phase"] == "closed" and row["note"] == title and row["answer"] == body
+    card = render(row, 208.0)
+    assert card["header"]["title"]["content"] == title and card["header"]["template"] == "grey"
+    assert [e.get("content") for e in card["body"]["elements"]] == [body]  # 只有提示，没有空的「思路与进展」
+    assert "闲聊" not in json.dumps(card, ensure_ascii=False)  # router 的内部理由不外露
+
+
+def test_router_unavailable_closes_receipt_card(env):
+    from person_bot.feishu.card import DISMISS_TEXT
+    t, _, eval_id = received(env, "new")
+    env.evals.relay_dropped(eval_id, 230.0)
+    row = card_of(env, t)
+    assert row["phase"] == "closed" and row["note"] == DISMISS_TEXT["unavailable"][0]
+
+
+def test_no_receipt_card_unless_fresh_and_addressed_to_bot(env):
+    plain, _, _ = received(env, "plain", addressed=None)
+    outsider, _, _ = received(env, "outsider", actor="ou_stranger")
+    old = trig("old", chat="oc_new", at=10.0, addressed=Addressed.mention_bot)  # 重启补收的旧消息
+    env.intake.receive(old, 5000.0)
+    assert card_of(env, plain) is None and card_of(env, outsider) is None and card_of(env, old) is None
+
+
+def test_requeued_direct_message_requires_current_permission(env):
+    dm = trig("dm", chat_type="p2p", addressed=Addressed.direct, at=300)
+    assert env.intake.receive(dm, 301) == "queued"
+    before = env.configs.current()
+    configure(env, whitelist=[p.to_json() for p in before.whitelist if p.open_id != ME])
+    [batch] = env.evals.start_ready(302)
+    [result] = env.evals.decide(batch.eval_id, [{"trigger_id": dm.id, "kind": "accept",
+                                               "worker": "qa", "title": "追问"}], 303)
+    assert not result["ok"] and result["error"] == "notWhitelisted"
+
+
+def test_cannot_open_a_second_ticket_for_an_existing_mandate(env):
+    from person_bot.intake import queue_on_thread
+    ticket, tr = task(env)
+    with env.store.tx() as tx:
+        queue_on_thread(tx, tr.threads[0], [tr.id])
+    [batch] = env.evals.start_ready(201)
+    [result] = env.evals.decide(batch.eval_id, [{"trigger_id":tr.id, "kind":"accept", "worker":"qa"}], 202)
+    assert not result["ok"] and result["error"] == "alreadyAccepted"
+    with env.store.tx() as tx:
+        assert [t["id"] for t in tx.select("ticket")] == [ticket.id]
+
+
+def test_playground_cannot_attach_to_a_real_ticket_even_for_same_owner(env):
+    from person_bot.playground import Playground
+    ticket, _ = task(env, actor=env.configs.current().owner_open_id)
+    pg = Playground(env.store, env.configs, env.intake, env.outbox)
+    code, sent = pg.send({"text": "模拟追问"}, 200)
+    assert code == 200
+    [b] = env.evals.start_ready(201)
+    [result] = env.evals.decide(b.eval_id, [{"trigger_id": sent["trigger_id"], "kind": "attach",
+                                            "ticket_id": ticket.id}], 202)
+    assert not result["ok"]
+    with env.store.tx() as tx:
+        assert not any(ch.startswith("web:") for ch in env.tickets.load(tx, ticket.id).subscriptions)

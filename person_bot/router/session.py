@@ -13,6 +13,7 @@ from typing import Callable
 
 from ..config import Config, ConfigStore
 from ..agents import UnknownCli, adapter_for
+from ..agents.claude import last_auth_failure
 from ..agents.session import TmuxAgent
 from ..executor.launch import private_dir, team_section, write_pb_wrapper
 from ..executor.tmux import Tmux
@@ -27,6 +28,7 @@ log = logging.getLogger(__name__)
 LEGACY_SESSION = "pb-router"
 RESTART_MIN_S, RESTART_MAX_S = 10, 300   # 连续重启的退避：10 秒起翻倍，最多 5 分钟
 TRUST_WATCH_S = 60
+CLAUDE_AUTH_FAILURE = "Router 的 Claude 登录已失效，请重新登录或切换 CLI"
 
 
 def router_prompt(config: Config, prompts_dir: Path, pb: Path | str) -> str:
@@ -92,8 +94,28 @@ class RouterSession:
 
     def on_hook(self, source: str, payload: dict) -> None:
         """登记三种 CLI 的回合结束与会话标识；DSH 从独立记录目录取得会话 ID。"""
-        if source in ("claude-prompt", "claude-stop", "codex-notify", "dst-bell"):
-            self._save_info(busy=source == "claude-prompt", callback_seen=True)
+        if source in ("claude-prompt", "claude-stop", "claude-failure"):
+            with self.store.tx() as tx:
+                i = tx.kv_get("router") or {}
+                if i.get("cli", "claude") != "claude" or payload.get("agent_id"):
+                    return
+                if payload.get("session_id") and payload["session_id"] != i.get("session_id"):
+                    return
+                if source == "claude-prompt":
+                    i.update(busy=True, busy_since=self.clock())
+                elif source == "claude-failure":
+                    if not payload.get("session_id") or not i.get("busy"):
+                        return
+                    reason = CLAUDE_AUTH_FAILURE if payload.get("error") == "authentication_failed" else "Router 的 Claude 回合失败，请检查 CLI"
+                    i.update(busy=False, failure=reason)
+                else:
+                    i.update(busy=False, failure=None)
+                if payload.get("transcript_path"):
+                    i["transcript"] = payload["transcript_path"]
+                tx.kv_set("router", i | {"callback_seen": True})
+            return
+        if source in ("codex-notify", "dst-bell"):
+            self._save_info(busy=False, callback_seen=True)
         if source == "dst-bell":
             info = self.info()
             sid = self._adapter(info.get("cli", "claude")).resume_id(info.get("session_id"), self.state / "run" / "router")
@@ -103,6 +125,23 @@ class RouterSession:
             self._save_info(transcript=payload["transcript_path"])
         if source == "codex-notify" and payload.get("thread-id"):
             self._save_info(session_id=payload["thread-id"])
+
+    def _recover_claude_failure(self, i: dict, session: str, now: float) -> dict:
+        """旧版 Claude 或失败回调丢失时，按本轮实际结果补记，不能按空闲时长猜测。"""
+        since = i.get("busy_since", i.get("started_at", 0))
+        if not last_auth_failure(i.get("transcript"), i.get("session_id"), since, now):
+            return i
+        if self.tmux.attached(session):
+            return i
+        with self.store.tx() as tx:
+            current = tx.kv_get("router") or {}
+            # 读文件期间新来了 prompt/stop，或还有卡片未确认，保留最新状态。
+            if current != i or tx.kv_get("relay-queue"):
+                return current
+            current.update(busy=False, failure=CLAUDE_AUTH_FAILURE, callback_seen=True)
+            tx.kv_set("router", current)
+        log.warning("Claude 认证失败且未收到结束回调，已按本轮记录解除 router 忙碌状态")
+        return current
 
     def _router_cli(self, config) -> tuple[str, str | None]:
         """实际用来跑 router 的 CLI：配置的 CLI 不能受限运行（如旧库里直接写入）→ 改用 claude，并给出原因。"""
@@ -131,6 +170,8 @@ class RouterSession:
                 self._save_info(session_id=sid)
             self.start(now, resume=bool(sid) and not resume_failed)
             return "started"
+        if i.get("busy") and i.get("cli", "claude") == "claude":
+            i = self._recover_claude_failure(i, session, now)
         config = self.configs.current()
         pending = (i.get("cli", "claude"), i.get("model", ""), i.get("effort", "")) != (
             self._router_cli(config)[0], config.router_model, config.router_effort)
@@ -145,12 +186,16 @@ class RouterSession:
         if (now - i.get("started_at", 0) <= TRUST_WATCH_S and not i.get("transcript")
                 and self._adapter(i.get("cli", "claude")).trust_prompt):
             self.agent.answer_trust(session)
-        for b in ([] if pending else self.evals.start_ready(now)):
-            self._enqueue_card(b, b.eval_id, now)
+        # Store.tx 嵌套复用同一事务，生成卡片失败时，输入仍留在 pending。
+        with self.store.tx() as tx:
+            if is_paused(tx):
+                return "paused"
+            for b in ([] if pending else self.evals.start_ready(now)):
+                self._enqueue_card(b, b.eval_id, now)
         if self.tmux.attached(session):
             return "attached"
         def paste(text):
-            self._save_info(busy=True)
+            self._save_info(busy=True, busy_since=now)
             self.tmux.paste(session, text)
         r = self.relay.step(now, paste=paste, seen=self._seen,
                             on_seen=self._on_seen)
@@ -163,9 +208,10 @@ class RouterSession:
             log.error("router 没有确认收到 %s：%s", head["msg_id"], reason)
             self._add_problem(now, reason)
             if twice:
-                self.relay.remove(head["msg_id"], now)
-                self._save_info(stuck_head=None)
-                self._dropped(head, now)
+                with self.store.tx():
+                    self.relay.remove(head["msg_id"], now)
+                    self._save_info(stuck_head=None)
+                    self._dropped(head, now)
             else:
                 self._save_info(stuck_head=ident)
                 self.tmux.kill(session)
@@ -256,16 +302,18 @@ class RouterSession:
                 raise RuntimeError("router 正在被人工接管，稍后应用配置")
             self.tmux.kill(previous_session)
         self._save_info(token=token, session_id=session_id, cli=cli, session=session,
-                        model=config.router_model, effort=config.router_effort, busy=True, started_at=now, transcript=None if not resume
+                        model=config.router_model, effort=config.router_effort, busy=True, busy_since=now, failure=None,
+                        started_at=now, transcript=None if not resume
                         else prev.get("transcript"), restarts=restarts, restart_delay=delay,
                         next_start_at=now + delay, resumed=resume, callback_seen=False)
         # 先存 token 再起 CLI：答信任框的轮询期间新 router 的回调就可能到达，token 不在库里会被丢弃
         self.agent.launch(adapter, session, run_dir, argv, env, pb)
         # 未决批次重新送达：先丢掉队列里的旧卡片，再用新 msg id 排入（避免被「已确认」记录挡住）
-        self.relay.drop("candidate")
-        self.relay.reset_pastes()
-        for b in self.evals.outstanding():
-            self._enqueue_card(b, f"{b.eval_id}-r{restarts}" if restarts else b.eval_id, now)
+        with self.store.tx():
+            self.relay.drop("candidate")
+            self.relay.reset_pastes()
+            for b in self.evals.outstanding():
+                self._enqueue_card(b, f"{b.eval_id}-r{restarts}" if restarts else b.eval_id, now)
         self._resend_unanswered_reports(restarts, now)
 
     def _resend_unanswered_reports(self, restarts: int, now: float) -> None:

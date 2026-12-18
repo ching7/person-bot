@@ -2,14 +2,14 @@
 from .config import Config
 from .model import ActorKind, Addressed, Strength, Trigger
 
+JOIN_REASON = "机器人进群只登记群信息，不自动总结"
+
 
 def admit(trigger: Trigger, config: Config) -> tuple[Strength, str]:
+    if trigger.addressed == Addressed.bot_added:
+        return Strength.filtered, JOIN_REASON
     if trigger.actor_kind != ActorKind.person:
         return Strength.context, "机器人或系统发的消息"
-    if trigger.addressed == Addressed.bot_added:
-        if trigger.actor == config.owner_open_id:
-            return Strength.explicit, "本人把 bot 拉进群"
-        return Strength.filtered, "别人把 bot 拉进群"
     if not config.is_whitelisted(trigger.actor):
         return Strength.filtered, "不在白名单"
     if trigger.chat_type == "group" and config.group(trigger.chat_id).receive == "off":

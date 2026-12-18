@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .effects import Effects
-from .feishu.card import AGENT_LABELS, CLOSE_TEXT, CLOSED_DEFAULT
+from .feishu.card import AGENT_LABELS, CLOSE_TEXT, CLOSED_DEFAULT, DISMISS_TEXT
 from .ids import key
 from .model import Trigger
 from .outbox import LIMITS, Outbox
@@ -56,8 +56,10 @@ class Cards:
             raise ValueError("tooLong")
         row = self.get(tx, trigger.id)
         if row is not None and row["ticket_id"] != ticket_id:
+            # 回执卡片（receipt，还没有工单）被接单：原地变成工单卡片，用时仍从收到消息算起
+            started = row["started_at"] if row["ticket_id"] is None and row["phase"] in OPEN else now
             row.update(ticket_id=ticket_id, worker=worker, ack=ack, steps=[], phase="running", answer=None,
-                       note=None, started_at=now, ended_at=None, streamed_rev=None, keys=[])
+                       note=None, started_at=started, ended_at=None, streamed_rev=None, keys=[])
             self._changed(tx, row, now)
             return True
         if row is not None:
@@ -66,10 +68,31 @@ class Cards:
             row["ack"] = ack
             self._changed(tx, row, now)
             return True
-        row = {"trigger_id": trigger.id, "ticket_id": ticket_id, "worker": worker, "channel": trigger.threads[0],
-               "reply_to": trigger.source_ref, "ack": ack, "steps": [], "phase": "running", "answer": None,
-               "note": None, "started_at": now, "ended_at": None, "rev": 0, "card_id": None, "message_id": None,
-               "seq": 1, "streamed_rev": None, "fallback": False, "keys": []}
+        self._changed(tx, self._new(trigger, ticket_id, worker, ack, now), now)
+        return True
+
+    @staticmethod
+    def _new(trigger: Trigger, ticket_id: str | None, worker: str | None, ack: str, now: float) -> dict:
+        return {"trigger_id": trigger.id, "ticket_id": ticket_id, "worker": worker, "channel": trigger.threads[0],
+                "reply_to": trigger.source_ref, "ack": ack, "steps": [], "phase": "running", "answer": None,
+                "note": None, "started_at": now, "ended_at": None, "rev": 0, "card_id": None, "message_id": None,
+                "seq": 1, "streamed_rev": None, "fallback": False, "keys": []}
+
+    def receipt(self, tx: Tx, trigger: Trigger, now: float) -> bool:
+        """收到就先回一张「正在处理」卡片，不等 router 研判（此时还没有工单）。
+        之后接单 / 送入工单由 open 原地接管；没接单由 dismiss 收尾成一句说明。"""
+        if self.get(tx, trigger.id) is not None:
+            return False
+        self._changed(tx, self._new(trigger, None, None, "", now), now)
+        return True
+
+    def dismiss(self, tx: Tx, trigger_id: str, reason: str, now: float) -> bool:
+        """回执卡片没等到接单（忽略、研判失败、这条消息是叫停）：收尾成灰色的友好提示。已归工单的卡片不动。"""
+        row = self.get(tx, trigger_id)
+        if row is None or row["ticket_id"] is not None or row["phase"] not in OPEN:
+            return False
+        title, body = DISMISS_TEXT[reason]
+        row.update(phase="closed", note=title, answer=body, ended_at=now)
         self._changed(tx, row, now)
         return True
 

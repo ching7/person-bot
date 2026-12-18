@@ -26,7 +26,7 @@ def test_page_has_all_routes_and_vendor():
 
 
 @pytest.mark.skipif(not Path(NODE).exists(), reason="没有 node")
-def test_page_script_parses():
+def test_page_script_and_components_parse():
     r = subprocess.run([NODE, "--check", str(WEB / "app.js")], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     # JS 语法检查不解析 Vue 模板；用随页面发布的编译器检查实际注册的组件。
@@ -58,9 +58,18 @@ function compile(component) {
   Object.values(component.components || {}).forEach(compile);
 }
 compile(ctx.app);
+
 """
     r = subprocess.run([NODE, "-e", code, str(WEB)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-3000:]
+
+
+def test_web_has_no_desktop_assets():
+    for name in ["admin.html", "app.js"]:
+        content = (WEB / name).read_text().lower()
+        assert "mascot" not in content and "scene-place" not in content
+    assert not list(WEB.glob("mascot*"))
+    assert not (WEB.parent / "scene.py").exists()
 
 
 @pytest.mark.skipif(not Path(NODE).exists(), reason="没有 node")
@@ -305,34 +314,6 @@ const answer = (index, value) => requests[index].resolve({ok: true, json: async 
 """
     r = subprocess.run([NODE, "-e", code, str(WEB)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-4000:]
-
-
-def test_mascot_wired_with_router_poses():
-    """右下角立绘：router 的每个姿势都有图；worker 的图按 CLI 取，缺图时退回文字牌（同人图不随公开版分发）。"""
-    js = (WEB / "app.js").read_text()
-    assert '<Mascot v-if="mascotOn" :home="home" @go="go"/>' in js and "Config, Mascot }" in js
-    names = lambda const: re.search(rf"const {const} = \[(.*?)\];", js).group(1).replace('"', "").replace(" ", "").split(",")
-    poses, fun = names("POSES"), names("FUN_POSES")
-    assert {"base", "wave", "think", "dispatch", "cheer", "panic", "wrench", "pause", "sleep", "poke"} == set(poses) and len(fun) >= 6
-    for name in [f"router-{p}.webp" for p in poses + fun + ["blink"]] + ["avatar.webp"]:
-        data = (WEB / "mascot" / name).read_bytes()
-        assert data[:4] == b"RIFF" and data[8:12] == b"WEBP", name
-    # worker 的图不保证存在：标准立绘和各工作状态图都有缺图时的退路
-    assert names("WORKER_POSES") == ["work", "search", "ask", "wait", "done"]
-    assert "'worker-' + w.cli + '.webp'" in js and '@error="missing[w.cli] = true"' in js
-    assert "'worker-' + w.cli + '-' + p + '.webp'" in js and "@error=\"missing[w.cli + '-' + p] = true\"" in js
-    html = (WEB / "admin.html").read_text()
-    assert ".mascot{position:fixed" in html and "prefers-reduced-motion:reduce){.mascot" in html
-
-
-def test_mascot_blink_overlays_eyes_and_has_switch():
-    """眨眼是叠在站姿上的一小块图，不整张换图（整张淡入淡出会闪）；立绘能在侧栏关掉。"""
-    js = (WEB / "app.js").read_text()
-    assert '<img class="blink" :class="{on: blinking}"' in js and '"blink"' not in re.search(r"const POSES = \[(.*?)\];", js).group(1)
-    html = (WEB / "admin.html").read_text()
-    assert ".mascot-router>img.blink{z-index:2;transition:none" in html
-    assert "transition:opacity 0s .2s" in html   # 旧姿势等新姿势完全显示后再撤
-    assert 'localStorage.getItem("pb-mascot-on")' in js and 'class="side-switch"' in js and "setMascotOn(false)" in js
 
 
 @pytest.mark.skipif(not Path(NODE).exists(), reason="没有 node")

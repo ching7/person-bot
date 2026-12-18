@@ -12,7 +12,7 @@ from tests.router.test_session import env as rs_env  # noqa: F401
 from person_bot.feishu.translate import from_event
 from person_bot.ids import key
 from person_bot.intake import Intake, queue_on_thread
-from person_bot.model import Report, ReportState, TicketState
+from person_bot.model import Addressed, Report, ReportState, TicketState
 
 
 # C1：requeue 不能绕过白名单，也不能让已开过工单的消息再开一张
@@ -21,6 +21,22 @@ def test_requeue_rejects_filtered_trigger(env):
     Intake(env.store, env.configs, env.tickets).receive(stranger, now=1.0)
     code, _ = env.pb.handle("requeue", "router-tok", {"trigger_id": stranger.id})
     assert code == 400 and env.evals.start_ready(2.0) == []
+
+
+def test_join_cannot_be_requeued_but_explicit_summary_still_works(env):
+    intake = Intake(env.store, env.configs, env.tickets)
+    owner = env.configs.current().owner_open_id
+    join = trig("ev_join", actor=owner, addressed=Addressed.bot_added, thread="oc_g:joined", chat="oc_g")
+    assert intake.receive(join, now=1) == "filtered"
+    code, _ = env.pb.handle("requeue", "router-tok", {"trigger_id": join.id})
+    assert code == 400 and not env.evals.start_ready(2)
+    request = trig("om_sum", actor="ou_w", addressed=Addressed.mention_bot, chat="oc_g",
+                   thread="oc_g:om_sum", text="请总结本群今天的讨论")
+    assert intake.receive(request, now=3) == "queued"
+    [batch] = env.evals.start_ready(4)
+    [decision] = env.evals.decide(batch.eval_id, [{"trigger_id": request.id, "kind": "accept", "worker": "summary",
+                                                  "title": "今日讨论", "ack": "收到"}], 5)
+    assert decision["ok"] and decision["ticket_id"]
 
 
 def test_requeue_rejects_already_accepted_trigger(env):

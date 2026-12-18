@@ -245,7 +245,8 @@ class Admin:
         who 为空：只列出本群一天内 @ 过 bot 但被拦下的人，不改配置。"""
         from .intake import DENY_RECENT_KEEP_S
         config = self.configs.current()
-        if trigger.get("actor") != config.owner_open_id:
+        if (trigger.get("source") != "feishu" or trigger.get("actor_kind") != "person"
+                or not config.owner_open_id or trigger.get("actor") != config.owner_open_id):
             return 403, {"error": "只有林晓本人发的消息才能授权，请引用她的那条消息的 trigger_id"}
         chat = trigger.get("chat_id") or ""
         with self.store.tx() as tx:
@@ -386,6 +387,8 @@ class Admin:
             if name == "pause":
                 with self.store.tx() as tx:
                     took = set_paused(tx, bool(body.get("on")), now)
+                    if not body.get("on"):
+                        self.tickets.resume_deferred(tx, now)
                 if took:
                     self.evals.shift_delivered(took)
                 return 200, {"paused": bool(body.get("on"))}
@@ -519,12 +522,19 @@ class Admin:
             if t.state != TicketState.open:
                 return 400, {"error": "工单已结束，不能重试"}
             fx = self.tickets.effects
+            redelivering = False
             for row in tx.select("effect", "kind='delivery'"):
                 e = Effect.from_json(row)
                 if e.payload.get("ticket_id") == t.id and e.attempts:
-                    fx._put(tx, dataclasses.replace(e, due=now, attempts=0, error=None))
+                    payload = dict(e.payload)
+                    if payload.pop("await_retry", False):
+                        tx.kv_set(f"pastes:{e.key}", 0)
+                        redelivering = True
+                    fx.enqueue(tx, e.kind, e.key, payload, now)
             a = t.assignments[-1] if t.assignments else None
             if a is not None and a.state == AssignmentState.running and a.cli_alive:
+                if redelivering:
+                    return 200, {"ok": True, "how": "已安排重新投递原消息"}
                 self.tickets._add_input(tx, t, Input(key("input", t.id, "retry", repr(now)), "note", None,
                                                      "人工要求重试：请检查刚才卡住或失败的原因，继续处理，"
                                                      "结束时用 pb report 汇报。", now), now)
@@ -562,6 +572,14 @@ class Admin:
 
     def accept(self, body: dict) -> tuple[int, dict]:
         """等价于 router 的一条 accept：接该话题最新的一条待研判消息，其余同批消息忽略。"""
+        # 同批旧消息的合并也必须回滚，否则无效目录会留下一个无人投递的研判批次。
+        try:
+            with self.store.tx():
+                return self._accept(body)
+        except ValueError as e:
+            return 400, {"error": str(e)}
+
+    def _accept(self, body: dict) -> tuple[int, dict]:
         now = self.clock()
         batch = self.evals.start_thread(body["thread"], now)
         if batch is None:
@@ -577,7 +595,7 @@ class Admin:
         results = self.evals.decide(batch.eval_id, items, now)
         r = results[-1]
         if not r["ok"]:
-            return 400, {"error": r["error"]}
+            raise ValueError(r["error"])
         with self.store.tx() as tx:
             t = self.tickets.load(tx, r["ticket_id"])
         return 200, {"ticket_id": t.id, "session": worker_session(t.cli, t.id, t.seq)}

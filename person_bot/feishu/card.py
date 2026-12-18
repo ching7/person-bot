@@ -5,6 +5,13 @@ import re
 
 CLOSE_TEXT = {"stopped": "已停止", "dropped": "已有人处理，无需回复", "handback": "已转到其他话题处理"}
 CLOSED_DEFAULT = "已结束"
+# 研判前先发的回执卡片（还没有工单）最后没接单时的收尾：标题 + 正文。不写 router 的内部理由。
+DISMISS_TEXT = {
+    "ignored": ("这条我先不单独回复", "这条消息我没有单独处理：可能已和相邻的消息并在一起处理，或者看起来不需要我跟进。\n"
+                                 "需要我帮忙的话，请再 @ 我一次，把要做的事说具体一些。"),
+    "unavailable": ("暂时没能处理", "这条消息我暂时没能处理，请稍后再 @ 我一次；着急的话请直接找本人。"),
+    "stopped": ("已停止", "已按这条消息停止处理。"),
+}
 MAX_STEPS = 8
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "dsh": "DSH"}
 COLORS = {"running": "blue", "waiting": "blue", "done": "green", "failed": "red", "closed": "grey"}
@@ -71,7 +78,9 @@ def render(row: dict, now: float) -> dict:
     else:
         body = " "
     elements = [steps, {"tag": "hr"}]
-    if row.get("answer") or row["phase"] == "done":
+    if row["phase"] == "closed" and not row.get("ack") and not row["steps"] and row.get("answer"):
+        elements = []  # 没接单的回执卡片：只留一句说明，不摆空的「思路与进展」
+    if elements and (row.get("answer") or row["phase"] == "done"):
         elements.append({"tag": "markdown", "element_id": "answer_title",
                          "content": "**📋 处理结果**" if row["phase"] == "done" else "**📝 正在整理**"})
     elements.append({"tag": "markdown", "element_id": "answer", "content": body})

@@ -23,7 +23,7 @@ from typing import Callable
 from .store import Store
 
 TIMEOUT_S = 10
-INTERVAL_S = 1800    # 定时探测间隔：每次真跑回合会花一点模型额度
+INTERVAL_S = 3600    # 定时探测间隔：每次真跑回合会花一点模型额度
 WORK_TIMEOUT_S = 300   # dsh-TUI 冷启动加模型回话实测会超过 2 分钟
 POLL_S = 2           # TUI 回合探测看画面的间隔
 FRESH_S = 2 * INTERVAL_S   # 自动选 CLI 只信这段时间内的探测结果
@@ -77,7 +77,7 @@ def _work_prompt() -> tuple[str, str]:
 PROBES: dict[str, dict] = {
     "claude": {"use": "router 与 worker", "bin": "~/.local/bin/claude", "version": ["--version"],
                "identity": ["auth", "status"], "parse": _claude,
-               # 临时对话：不落会话记录，免得每半小时在 ~/.claude 里多一条
+               # 临时对话：不落会话记录，免得每次探测都在 ~/.claude 里多一条
                # 思考强度压到最低：探测只看连通，不看答得好不好
                "work": ["-p", "{prompt}", "--max-turns", "1", "--no-session-persistence", "--effort", "low"],
                "model_flag": "--model"},

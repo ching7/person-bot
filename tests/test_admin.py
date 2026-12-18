@@ -401,3 +401,30 @@ def test_reply_in_feishu_thread_clears_waiting_answer(env):
         assert env.tickets.load(tx, tid).attention is None
     assert env.views.home(NOW)["pending"] == []
     assert env.admin.post("answer", {"ticket_id": tid, "text": "晚了"})[0] == 409
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_boundary_paused_followup_rechecks_authority_before_resuming(env, revoke):
+    tid = accept(env)
+    with env.store.tx() as tx:
+        env.tickets.end(tx, tid, "completed", NOW - 10)
+    env.admin.post("pause", {"on": True})
+    tr = trig("om_late", actor=ME, addressed=Addressed.mention_bot, chat="oc_g", thread="oc_g:om_1", at=NOW)
+    env.intake.receive(tr, NOW)
+    with env.store.tx() as tx:
+        assert env.tickets.load(tx, tid).state == TicketState.ended
+    if revoke:
+        assert env.admin.post("config", {"changes": {"whitelist": owner_list()}, "base_version": 2})[0] == 200
+    env.admin.post("pause", {"on": False})
+    with env.store.tx() as tx:
+        t = env.tickets.load(tx, tid)
+        assert (t.state == TicketState.open) == (not revoke)
+        assert sum(i.trigger_id == tr.id for i in t.inputs) == int(not revoke)
+
+
+def test_failed_manual_accept_does_not_strand_the_batch(env):
+    t = trig("retry", actor=ME, addressed=Addressed.mention_bot, at=NOW)
+    env.intake.receive(t, now=NOW)
+    assert env.admin.accept({"thread": t.threads[0], "directory": "/not-allowed"})[0] == 400
+    assert not env.evals.outstanding()
+    assert env.admin.accept({"thread": t.threads[0], "worker": "qa", "directory": env.dir})[0] == 200

@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from .config import AUTO_CLI, LAUNCH_SETTINGS, Config, ConfigStore
+from .gate import JOIN_REASON
 from .probe import fastest
 from .ids import key
 from .intake import empty_thread
@@ -60,9 +61,21 @@ class Evals:
     def _start(tx: Tx, thread: str, row: dict, version: int, now: float) -> Batch | None:
         if row["evaluating"] is not None or not row["pending"]:
             return None
-        ids = tuple(row["pending"])
-        eval_id = key("eval", thread, str(version), repr(now), *ids)
+        # 旧版本可能在切换 Router 前就把入群事件排进队列。恢复时仅保留真实请求。
+        kept = []
+        for tid in row["pending"]:
+            if (tx.get("trigger", tid) or {}).get("addressed") == Addressed.bot_added:
+                disposition = tx.get("disposition", tid)
+                if disposition:
+                    tx.put("disposition", tid, disposition | {"result": "filtered", "reason": JOIN_REASON})
+            else:
+                kept.append(tid)
         row["pending"] = []
+        if not kept:
+            _save_thread(tx, thread, row)
+            return None
+        ids = tuple(kept)
+        eval_id = key("eval", thread, str(version), repr(now), *ids)
         row["evaluating"] = {"eval_id": eval_id, "trigger_ids": list(ids), "decided": [],
                              "version": version, "started_at": now, "delivered_at": None}
         _save_thread(tx, thread, row)
@@ -173,6 +186,10 @@ class Evals:
         tid = item.get("trigger_id")
         if tid not in ev["trigger_ids"] or tid in ev["decided"]:
             return self._result(item, "unknownTrigger")
+        trigger = Trigger.from_json(tx.get("trigger", tid))
+        if trigger.addressed == Addressed.bot_added:
+            # 升级前已交给旧 Router 的批次仍可能返回 accept，按忽略收尾。
+            item = {"trigger_id": tid, "kind": "ignore", "reason": JOIN_REASON}
         kind = item.get("kind")
         ignored = []
         if kind == "accept":
@@ -188,14 +205,23 @@ class Evals:
             error = "badKind"
         if error:
             return self._result(item, error)
-        trigger = Trigger.from_json(tx.get("trigger", tid))
         group_message = (trigger.chat_type == "group" and trigger.actor_kind == ActorKind.person
                          and (trigger.addressed in (Addressed.mention_bot, Addressed.mention_owner)
                               or trigger.meta.get("group_continuation")))
-        if group_message and kind != "ignore" and not config.is_whitelisted(trigger.actor):
-            return self._result(item, "notWhitelisted")
+        if kind != "ignore":
+            # 重新排队时，入队前的白名单或群设置可能已失效。保留合法的引用和同群接续。
+            if trigger.actor_kind != ActorKind.person or not config.is_whitelisted(trigger.actor):
+                return self._result(item, "notWhitelisted")
+            if trigger.chat_type == "group" and trigger.source == "feishu":
+                mode = config.group(trigger.chat_id).receive
+                if mode == "off" or (mode != "all" and (trigger.addressed == Addressed.mention_owner
+                                                          or trigger.meta.get("group_continuation"))):
+                    return self._result(item, "groupDisabled")
         ticket_id = None
         if kind == "accept":
+            if tx.db.execute("SELECT 1 FROM ticket WHERE json_extract(value,'$.mandate.trigger_id')=? LIMIT 1",
+                             (tid,)).fetchone():
+                return self._result(item, "alreadyAccepted")
             t = self.tickets.accept(tx, trigger=trigger, item=item | {"eval_id": ev["eval_id"]},
                                     policy_version=ev["version"], now=now)
             ticket_id = t.id
@@ -221,6 +247,8 @@ class Evals:
                 self.tickets.attach(tx, ticket_id, tid, now)
             else:
                 self.tickets.stop(tx, ticket_id, by_person=True, now=now)
+        if self.cards is not None and kind in ("ignore", "stop"):  # 研判前先发的回执卡片：没接单，收尾成说明
+            self.cards.dismiss(tx, tid, "ignored" if kind == "ignore" else "stopped", now)
         delivered = ev["delivered_at"]
         self._record(tx, ev["eval_id"], thread, (tid,), DecisionKind(kind), item.get("reason", ""), now,
                      ticket_id, item.get("category"), now - delivered if delivered is not None else None)
@@ -278,6 +306,9 @@ class Evals:
             self._requeue(row)
         else:
             row["evaluating"] = None
+            if self.cards is not None:  # 不再自动重试：回执卡片别一直挂着「正在处理」
+                for tid in rest:
+                    self.cards.dismiss(tx, tid, "unavailable", now)
 
     def _record(self, tx: Tx, eval_id: str, thread: str, trigger_ids: tuple[str, ...], kind: DecisionKind,
                 reason: str, now: float, ticket_id: str | None, category: str | None,

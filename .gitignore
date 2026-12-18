@@ -6,5 +6,5 @@ __pycache__/
 state.smoke/
 .DS_Store
 
-# worker 立绘各人自备，不进仓库（见 person_bot/web/mascot/CREDITS.md）
-person_bot/web/mascot/worker-*.webp
+# 本地自备的角色素材不公开
+person_bot/web/mascot/

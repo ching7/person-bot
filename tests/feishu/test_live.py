@@ -33,9 +33,12 @@ def test_on_message_bot_self_dropped(env):
     assert env.feed.on_message(EV_BOT_SELF) == "dropped"
 
 
-def test_on_bot_added_first_time_queued(env):
-    assert env.feed.on_bot_added(EV_BOT_ADDED) == "queued"
+def test_on_bot_added_registers_group_without_creating_work(env):
+    assert env.feed.on_bot_added(EV_BOT_ADDED) == "filtered"
     assert env.feed.on_bot_added(EV_BOT_ADDED) == "duplicate"
+    with env.store.tx() as tx:
+        assert tx.kv_get("feishu-chats")["oc_g2"] == "group"
+        assert not tx.select("thread") and not tx.select("card") and not tx.select("outbox")
 
 
 def test_redelivered_event_is_duplicate(env):

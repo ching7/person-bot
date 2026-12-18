@@ -63,7 +63,8 @@ def worker_seconds(t: Ticket) -> float | None:
 
 def WEB_BUILD() -> int:
     try:
-        return int((Path(__file__).parent / "web" / "app.js").stat().st_mtime)
+        web = Path(__file__).parent / "web"
+        return max((web / f).stat().st_mtime_ns // 1_000_000 for f in ("app.js", "admin.html"))
     except OSError:
         return 0
 
@@ -211,16 +212,16 @@ class Views:
                             "ticket": r["ticket_id"], "purpose": r["purpose"]})
         pending.sort(key=lambda p: p["since"])
         counts: dict[str, int] = {}
-        active = []   # 进行中的工单：右下角立绘按它决定出场的 worker（哪种 CLI、在干活还是在等人）
+        active = []   # 进行中的工单，不含本轮已交付、话题尚未过期的记录
         for t in tickets:
             if t.state == TicketState.open:
                 s = self._stage(t, effects)
                 counts[s] = counts.get(s, 0) + 1
                 if s != "idle":   # idle = 这一轮已经交差，只是话题还没过期
-                    active.append({"id": t.id, "short": short(t.id, t.seq), "title": t.title, "cli": t.cli,
+                    active.append({"id": t.id, "short": short(t.id, t.seq), "title": t.title, "cli": t.cli, "model": t.model,
                                    "worker": t.worker.value, "stage": s, "step": None})
         with self.store.tx() as tx:
-            for a in active:   # worker 最近报的一步（pb step），立绘头顶显示；编码工单不报步骤，为 None
+            for a in active:   # worker 最近报的一步（pb step）；编码工单不报步骤，为 None
                 cards = sorted(tx.select("card", "ticket=?", (a["id"],)), key=lambda r: r["started_at"])
                 steps = [r["steps"][-1] for r in cards if r["phase"] in ("running", "waiting") and r.get("steps")]
                 a["step"] = steps[-1] if steps else None
@@ -275,6 +276,8 @@ class Views:
             reasons.append("飞书长连接断开")
         if snap and not snap.get("router_alive", True):
             reasons.append("router 不在线")
+        elif failure := self.router_info().get("failure"):
+            reasons.append(failure)
         if problems:
             reasons.append(f"{len(problems)} 条回复发送失败")
         if data["kv"]["gitee-repos-error"]:

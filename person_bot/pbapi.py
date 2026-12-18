@@ -106,6 +106,15 @@ class PbApi:
             return 401, {"error": "badToken"}
         if cmd not in WORKER_CMDS:
             return 403, {"error": f"worker 不能用 {cmd}"}
+        target = body.get("reply_to") if cmd == "report" else body.get("trigger_id")
+        if cmd in {"ack", "handback", "grant"} or (cmd in {"report", "answer", "step"} and target):
+            if not target or not t.owns(target):
+                return 403, {"error": "消息不属于本工单，或仅作上下文"}
+        if cmd == "read":
+            ident = body["id"]
+            if ident != t.id and ident not in t.subscriptions and not any(
+                    i.kind == "trigger" and i.trigger_id == ident for i in t.inputs):
+                return 403, {"error": "只能读取本工单的输入和订阅话题"}
         now = self.clock()
         with self.store.tx() as tx:  # 活动心跳：执行器据此判断疑似卡住
             self.tickets.assignment_update(tx, t.id, active_at=now)
@@ -125,7 +134,8 @@ class PbApi:
                 self.tickets.assignment_update(tx, t.id, reported_at=now)
             return 200, {"ok": True}
         if cmd == "handback":
-            self.tickets.handback(t.id, body["trigger_id"], body.get("reason", ""), now)
+            if not self.tickets.handback(t.id, body["trigger_id"], body.get("reason", ""), now):
+                return 403, {"error": "只能交回本工单仍持有的后续消息"}
             return 200, {"ok": True}
         if cmd == "unrelated":
             with self.store.tx() as tx:
@@ -178,12 +188,13 @@ class PbApi:
 
     def _read(self, t: Ticket, ident: str) -> dict:
         with self.store.tx() as tx:
-            row = tx.get("trigger", ident)
-            if row:
-                return {"trigger": row}
             if ident == t.id:
                 return {"ticket": t.to_json()}
-            msgs = [r for r in tx.select("trigger", order="at") if ident in r.get("threads", [])][-50:]
+            inputs = {i.trigger_id for i in t.inputs if i.kind == "trigger"}
+            if ident in inputs:
+                return {"trigger": tx.get("trigger", ident)}
+            msgs = [r for r in tx.select("trigger", order="at")
+                    if r["id"] in inputs and ident in r.get("threads", [])][-50:]
             return {"thread": ident, "messages": msgs}
 
 

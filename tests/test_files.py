@@ -100,7 +100,7 @@ def test_file_is_uploaded_to_group_folder_and_link_posted_in_thread(env):
     assert env.api.sent == []                                                               # 不再往群里发文件消息
     assert len(links(env)) == 1 and "minio_migrate.sh" in links(env)[0]["text"]
     assert "https://x.example/file/boxtoken" in links(env)[0]["text"]
-    assert file_events(env)[-1]["sent"] is True and file_events(env)[-1]["to"] == "云文档链接"
+    assert file_events(env)[-1]["queued"] is True and file_events(env)[-1]["to"] == "云文档链接"
 
 
 def test_private_chat_file_is_granted_to_the_requester_only(store, configs, tmp_path):
@@ -178,7 +178,7 @@ def test_owner_release_publishes_the_held_file_without_the_worker(env):
     assert env.files.run_once(62.0) == 0                                   # 只发一次
     with env.store.tx() as tx:
         assert env.tickets.open_owner_todos(tx) == []
-    assert file_events(env)[-1]["sent"] is True
+    assert file_events(env)[-1]["queued"] is True
     assert not any(k == "launch" for k, _ in env.effects.enqueued[1:])     # 没有再拉起 worker
 
 
@@ -232,8 +232,9 @@ def test_archive_creates_group_folder_once_and_uploads_relative_path(tmp_path):
     assert arc.put(f, "新群/带斜杠") == {"token": "box_new", "url": "https://x/file/box_new"}
     assert calls[0][0] == ["+create-folder", "--name", "新群 带斜杠", "--folder-token", "root_tok"]
     assert calls[1] == (["+upload", "--file", "./报告.md", "--folder-token", "fld_new"], str(f.parent))
-    assert arc.put(f, "老群")["token"] == "box_new" and len(calls) == 3          # 已有文件夹不再建
-    assert json.loads((tmp_path / "bot-files.json").read_text())["folders"]["新群 带斜杠"] == "fld_new"
+    assert arc.put(f, "老群")["token"] == "box_new" and len(calls) == 3
+    registry = json.loads((tmp_path / "bot-files.json").read_text())
+    assert registry["by_chat"]["private"] == "fld_new" and registry["folders"]["老群"] == "fld_old"
 
 
 def test_archive_grants_group_read_on_folder_once(tmp_path):
@@ -253,7 +254,7 @@ def test_archive_grants_group_read_on_folder_once(tmp_path):
     arc.put(f, "某群", "oc_x")
     grants = [c for c in calls if c[0] == "api"]
     assert len(grants) == 1                                                     # 每个文件夹只授权一次
-    assert grants[0][1:3] == ["POST", "/open-apis/drive/v1/permissions/fld/members"]
+    assert grants[0][1:3] == ["POST", "/open-apis/drive/v1/permissions/box/members"]  # 旧目录 fld 不追加授权
     assert json.loads(grants[0][grants[0].index("--data") + 1]) == {
         "member_type": "openchat", "member_id": "oc_x", "perm": "view"}
     assert json.loads(grants[0][grants[0].index("--params") + 1])["need_notification"] is False
@@ -344,7 +345,16 @@ def test_blocked_ticket_is_completed_after_released_file_is_sent(env):
     with env.store.tx() as tx:
         env.tickets.finish_owner_todo(tx, 60.0, "dm", choice=0)
     assert _state(env) == ("open", None)             # 文件还没真发出去，先不收尾
+    from person_bot.effects import Effects
+    from person_bot.outbox import Outbox
+    env.files.outbox = Outbox(env.store, Effects(env.store))
     env.files.run_once(61.0)
+    assert _state(env) == ("open", None)
+    [queued] = env.files.outbox.sendable(62.0)
+    env.files.outbox.sent(queued["key"], 63.0)
+    env.files.run_once(64.0)
+    assert len(env.archive.put_calls) == 1
+    assert file_events(env)[-1]["sent"] is True
     assert _state(env) == ("ended", "completed")
 
 
@@ -371,3 +381,42 @@ def test_ticket_stays_open_when_release_fails_or_worker_is_still_working(env):
     with env.store.tx() as tx:                       # worker 正在一个回合里：不动它
         env.tickets.assignment_update(tx, env.ticket.id, turn_started_at=70.0, turn_ended_at=None)
         assert env.tickets.settle_after_owner(tx, env.ticket.id, 71.0) is False
+
+
+def test_archive_does_not_mix_groups_or_private_files_with_same_name(tmp_path):
+    seen = []
+    created = []
+    def run(cmd, **kw):
+        if "+create-folder" in cmd:
+            created.append(cmd)
+            token = "fld" + str(len(created))
+        else:
+            token = "file"
+            if "+upload" in cmd:
+                seen.append(cmd[cmd.index("--folder-token") + 1])
+        return SimpleNamespace(stdout=json.dumps({"code": 0, "data": {"token": token}}), stderr="")
+    arc = Archive(tmp_path, run=run)
+    for chat_id in ["oc_one", "oc_two", None, "oc_one"]:
+        arc.put(tmp_path / "demo.txt", "私聊", chat_id)
+    assert len(set(seen)) == 3 and seen[0] == seen[-1]
+
+
+def test_boundary_file_release_survives_pause_and_interruption(env, monkeypatch):
+    from person_bot.store import set_paused
+    (env.work / "db.env").write_text("DB_PASSWORD=Test123456\n")
+    env.files.deliver(env.ticket, {"path":"db.env"}, 5)
+    with env.store.tx() as tx:
+        todo = env.tickets.open_owner_todos(tx)[0]
+        env.tickets.finish_owner_todo(tx, 60, "web", todo_id=todo["id"], choice=0)
+        set_paused(tx, True, 61)
+    assert env.files.run_once(62) == 0 and not env.archive.put_calls
+    with env.store.tx() as tx:
+        set_paused(tx, False, 63)
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("interrupted")
+    with monkeypatch.context() as patch:
+        patch.setattr(env.files, "_publish", interrupted)
+        with pytest.raises(RuntimeError):
+            env.files.run_once(64)
+    assert env.files.run_once(65) == 1 and len(env.archive.put_calls) == 1
+    assert env.files.run_once(66) == 0

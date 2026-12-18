@@ -195,7 +195,8 @@ class Repairs:
 
     def dm_reply(self, tx: Tx, trigger, config, now: float) -> tuple[str, str, list[str]] | None:
         """本人私聊回「同意 / 拒绝」；不是这种回复、或没有待确认的修复，返回 None 照常处理。"""
-        if trigger.chat_type != "p2p" or trigger.actor != config.owner_open_id:
+        if (trigger.source != "feishu" or trigger.actor_kind != "person" or trigger.chat_type != "p2p"
+                or trigger.actor != config.owner_open_id):
             return None
         m = REPLY.match(trigger.text or "")
         if not m:
@@ -212,6 +213,9 @@ class Repairs:
             rid = waiting[0]["id"]
         elif not any(r["id"] == rid for r in recs):
             return None
+        target = next((r for r in recs if r["id"] == rid), None)
+        if target and (trigger.at < target["at"] or not target.get("dm")):
+            return "filtered", "消息早于修复请求或该请求只能在后台处理", []
         try:
             rec = self.decide(tx, rid, m.group(1) == "同意", "私聊", now)
         except AlreadyDecided as e:

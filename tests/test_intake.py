@@ -32,9 +32,18 @@ def test_dm_continuation_within_window(intake, fake_tickets):
     assert fake_tickets.delivered == [("k2", "om_4", True)]
 
 
-def test_bot_added_only_first_time(intake):
-    assert intake.receive(trig("ev_1", actor=OWNER_OPEN_ID, addressed=Addressed.bot_added, chat="g1"), now=1.0) == "queued"
-    assert intake.receive(trig("ev_2", actor=OWNER_OPEN_ID, addressed=Addressed.bot_added, chat="g1"), now=2.0) == "filtered"
+def test_bot_added_never_starts_or_continues_work(intake, fake_tickets):
+    fake_tickets.live["g1:joined"] = [ticket("k1")]
+    for n, actor in enumerate((OWNER_OPEN_ID, OWNER_OPEN_ID, ME, "other"), 1):
+        event = trig(f"ev_{n}", actor=actor, addressed=Addressed.bot_added, chat="g1", thread="g1:joined")
+        assert intake.receive(event, now=n) == "filtered"
+    assert pending(intake, "g1:joined") == []
+    assert not fake_tickets.delivered and not fake_tickets.resumed
+    with intake.store.tx() as tx:
+        assert not tx.select("card") and not tx.select("outbox")
+        assert tx.kv_get("summary-joined:g1") is None
+    request = trig("om_summary", actor=ME, addressed=Addressed.mention_bot, chat="g1", text="请总结今天的讨论")
+    assert intake.receive(request, now=5) == "queued"
 
 
 def test_purge_text_keeps_summary_fields(intake):

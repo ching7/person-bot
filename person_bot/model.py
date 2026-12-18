@@ -238,6 +238,13 @@ class Ticket(Json):
     handoff: str | None = None        # 定位阶段 worker 写给仓库阶段自己的交接说明（pb workspace --note）
 
 
+    def owns(self, trigger_id: str) -> bool:
+        """上下文只读；已交回的追问不再是本工单的答复目标。"""
+        return trigger_id == self.mandate.trigger_id or any(
+            i.kind == "trigger" and i.trigger_id == trigger_id and i.owned and not i.handed_back
+            for i in self.inputs)
+
+
 @dataclasses.dataclass(frozen=True)
 class Decision(Json):
     id: str

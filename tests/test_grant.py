@@ -57,3 +57,12 @@ def test_pb_grant_only_accepts_this_tickets_messages(store):
     assert pb._grant(t, {"trigger_id": "t_other", "who": ["ou_x"]}, 1.0)[0] == 403
     assert pb._grant(t, {"trigger_id": "t_follow", "who": ["ou_x"]}, 1.0)[0] == 200
     assert calls == [["ou_x"]]
+
+
+def test_playground_cannot_grant_real_access(env):
+    out, ask = blocked_and_ask(env)
+    simulated = {**ask, "source": "web", "threads": ["web:simulation"]}
+    assert env.admin.grant(simulated, ["ou_x"], NOW)[0] == 403
+    assert not env.configs.current().is_whitelisted("ou_x")
+    with env.store.tx() as tx:
+        assert out.id not in (tx.get("thread", "oc_g:om_x") or {}).get("pending", [])

@@ -7,7 +7,7 @@ from person_bot.config import ConfigStore
 from person_bot.evals import Evals
 from person_bot.ids import key
 from person_bot.intake import queue_on_thread
-from person_bot.model import Decision, DecisionKind
+from person_bot.model import Addressed, Decision, DecisionKind
 
 THREAD = "c:root"
 
@@ -59,10 +59,38 @@ def env(store):
 
 
 def queue(env, msg):
-    t = trig(msg, thread=THREAD)
+    t = trig(msg, actor=env.configs.current().owner_open_id, thread=THREAD)
     with env.store.tx() as tx:
         tx.put("trigger", t.id, t.to_json(), at=t.at)
         queue_on_thread(tx, THREAD, [t.id])
+
+
+def test_legacy_join_in_queue_is_filtered_before_dispatch(env):
+    join = trig("ev_add", thread=THREAD, addressed=Addressed.bot_added)
+    with env.store.tx() as tx:
+        tx.put("trigger", join.id, join.to_json(), at=join.at)
+        queue_on_thread(tx, THREAD, [join.id])
+        tx.put("disposition", join.id, {"trigger_id": join.id, "result": "queued", "at": 1})
+    assert env.evals.start_ready(10) == []
+    with env.store.tx() as tx:
+        assert tx.get("disposition", join.id)["result"] == "filtered"
+        assert not tx.select("thread", "active=1")
+    queue(env, "om_request")
+    [batch] = env.evals.start_ready(12)
+    assert batch.trigger_ids == (key("feishu", "om_request"),)
+
+
+def test_inflight_join_cannot_be_accepted_by_old_router(env):
+    join = trig("ev_join", thread=THREAD, addressed=Addressed.bot_added)
+    with env.store.tx() as tx:
+        tx.put("trigger", join.id, join.to_json(), at=join.at)
+        tx.put("thread", THREAD, {"pending": [], "subscriptions": [], "evaluating": {
+            "eval_id": "old", "version": env.configs.current().version, "started_at": 1,
+            "trigger_ids": [join.id], "decided": [], "delivered_at": 2}}, active=1)
+    env.evals.decide("old", [accept("ev_join", worker="summary")], 3)
+    assert not env.fake_tickets.accepted and not env.fake_outbox.queued
+    assert not env.evals.outstanding()
+    assert last_decision(env).kind == DecisionKind.ignore
 
 
 def accept(msg, directory="~/work/billing", cli="claude", ack="收到", worker="coding", **kw):

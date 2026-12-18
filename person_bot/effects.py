@@ -53,8 +53,17 @@ class Effects:
 
     def due(self, kind: str, now: float, limit: int) -> list[Effect]:
         with self.store.tx() as tx:
-            rows = tx.select("effect", "kind=? AND due<=?", (kind, now), order=f"seq LIMIT {int(limit)}")
+            where = "kind=? AND due<=?"
+            if kind == "delivery":
+                where += " AND json_extract(value, '$.payload.await_retry') IS NOT 1"
+            rows = tx.select("effect", where, (kind, now), order=f"seq LIMIT {int(limit)}")
         return [Effect.from_json(r) for r in rows]
+
+    def block_delivery(self, tx: Tx, effect: Effect, error: str) -> None:
+        current = self._current(tx, effect)
+        if current:
+            self._put(tx, dataclasses.replace(current, payload=current.payload | {"await_retry": True},
+                                              attempts=max(current.attempts, HEALTH_FAILURES), error=error))
 
     def _current(self, tx: Tx, e: Effect) -> Effect | None:
         row = tx.get("effect", _id(e.kind, e.key))

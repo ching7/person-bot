@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -215,6 +216,114 @@ def test_router_restarts_when_cli_switched(env):
     env.rs.run_once(102.0)
     [new] = env.tmux.of("new")
     assert new[3][0] == "codex" and info(env)["cli"] == "codex" and info(env)["resumed"] is False
+
+
+def test_router_stop_failure_ends_turn_and_reports_failure_until_recovery(env):
+    env.rs.run_once(100)
+    settings = json.loads((env.tmp / "state/run/router/claude-settings.json").read_text())
+    assert settings["hooks"]["StopFailure"][0]["hooks"][0]["command"].endswith(" hook claude-failure")
+    sid = info(env)["session_id"]
+    env.rs.on_hook("claude-failure", {"session_id": "old", "error": "authentication_failed"})
+    assert info(env)["busy"]
+    env.rs.on_hook("claude-failure", {"session_id": sid, "error": "authentication_failed",
+                                      "error_details": "do not persist"})
+    assert not info(env)["busy"] and "登录" in info(env)["failure"]
+    assert "do not persist" not in str(info(env))
+    env.rs.on_hook("claude-prompt", {"session_id": sid})
+    assert info(env)["busy"]
+    env.rs.on_hook("claude-stop", {"session_id": sid})
+    assert not info(env)["busy"] and not info(env).get("failure")
+
+
+def auth_failure(env, at=101, **fields):
+    return json.dumps({"type": "assistant", "isApiErrorMessage": True, "isSidechain": False,
+                       "error": "authentication_failed", "sessionId": info(env)["session_id"],
+                       "timestamp": datetime.fromtimestamp(at, timezone.utc).isoformat(), **fields}) + "\n"
+
+
+def test_missing_stop_recovers_old_router_and_dispatches_waiting_message_once(env):
+    env.rs.run_once(100)
+    with env.store.tx() as tx:  # 修复前启动的常驻会话没有回合开始时间
+        row = tx.kv_get("router")
+        row.pop("busy_since", None)
+        tx.kv_set("router", row)
+    write_transcript(env, auth_failure(env))
+    env.configs.save({"router_cli": "codex"}, env.configs.current().version, "switch", 102)
+    env.intake.receive(from_event(EV_AT_BOT, CFG), now=103)
+    env.tmux.attached_names.add("pb-router-claude")
+    env.rs.run_once(120)
+    assert info(env)["busy"] and not env.tmux.of("kill")
+    env.tmux.attached_names.clear()
+    env.rs.run_once(122)
+    assert info(env)["cli"] == "codex" and info(env)["busy"] and not info(env).get("failure")
+    env.rs.run_once(124)
+    env.rs.run_once(126)
+    assert len(env.evals.outstanding()) == 1
+    assert [p[1] for p in env.tmux.of("paste")] == ["pb-router-codex"]
+
+
+@pytest.mark.parametrize("fields,tail", [
+    ({"sessionId": "wrong"}, ""), ({"isSidechain": True}, ""), ({"isApiErrorMessage": False}, ""),
+    ({"error": "other"}, ""), ({"timestamp": "invalid"}, ""), ({"type": "user"}, ""),
+    ({}, '{"type":"user"}\n'), ({}, '{"type":"assistant","message":{"stop_reason":"tool_use"}}\n'),
+    ({}, '{"type":'), ({}, '[]\n'),
+])
+def test_ambiguous_transcript_never_ends_a_live_turn(env, fields, tail):
+    env.rs.run_once(100)
+    env.tmux.screen = "Please run /login"  # 历史屏幕文字也不能作为依据
+    write_transcript(env, auth_failure(env, **fields) + tail)
+    env.rs.run_once(10000)
+    assert info(env)["busy"]
+
+
+def test_auth_failure_before_latest_prompt_or_paste_cannot_release_it(env):
+    env.rs.run_once(100)
+    write_transcript(env, auth_failure(env))
+    env.clock.now = 105
+    env.rs.on_hook("claude-prompt", {})
+    env.rs.run_once(120)
+    assert info(env)["busy"]
+    with env.store.tx() as tx:
+        env.relay.enqueue(tx, "pol-a", "[msg:pol-a] policy", "policy", {}, 121)
+    env.rs.run_once(122)
+    env.relay.remove("pol-a", 123)
+    write_transcript(env, auth_failure(env, at=121))
+    env.rs.run_once(140)
+    assert info(env)["busy"]
+
+
+def test_auth_failure_does_not_release_unconfirmed_paste(env):
+    env.rs.run_once(100)
+    with env.store.tx() as tx:
+        env.relay.enqueue(tx, "pol-a", "[msg:pol-a] policy", "policy", {}, 101)
+    env.rs.run_once(102)
+    write_transcript(env, auth_failure(env, at=103))
+    env.rs.run_once(120)
+    assert info(env)["busy"] and len(env.relay.pending()) == 1
+
+
+def test_prompt_arriving_during_recovery_is_not_cleared(env, monkeypatch):
+    env.rs.run_once(100)
+    def concurrent_prompt(*args):
+        env.clock.now = 120
+        env.rs.on_hook("claude-prompt", {})
+        return True
+    monkeypatch.setattr("person_bot.router.session.last_auth_failure", concurrent_prompt)
+    env.rs.run_once(120)
+    assert info(env)["busy"] and info(env)["busy_since"] == 120
+
+
+def test_missed_failure_does_not_skip_outstanding_eval(env):
+    env.rs.run_once(100)
+    env.intake.receive(from_event(EV_AT_BOT, CFG), now=101)
+    env.rs.run_once(102)
+    [batch] = env.evals.outstanding()
+    write_transcript(env, f'[msg:{batch.eval_id}]\n' + auth_failure(env, at=103))
+    env.rs.run_once(104)
+    env.configs.save({"router_cli": "codex"}, env.configs.current().version, "switch", 105)
+    env.rs.run_once(115)
+    assert not info(env)["busy"] and info(env)["cli"] == "claude"
+    assert env.evals.outstanding() == [batch]
 
 
 def test_codex_router_notify_records_thread_id(env):
@@ -445,3 +554,35 @@ def test_router_restart_does_not_resend_answered_report(env):
     env.tmux.dead.add("pb-router-claude")
     env.rs.run_once(110.0)
     assert not [x for x in env.relay.pending() if x["kind"] == "report"]
+
+
+def test_boundary_card_and_evaluation_commit_together(env, monkeypatch):
+    import pytest
+    env.rs.run_once(100)
+    env.intake.receive(from_event(EV_AT_BOT, CFG), now=101)
+    def unavailable(*args):
+        raise RuntimeError("interrupted")
+    monkeypatch.setattr(env.rs, "_enqueue_card", unavailable)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        env.rs.run_once(102)
+    assert not env.evals.outstanding()
+    assert len(env.evals.start_ready(103)) == 1
+
+
+def test_boundary_receipt_is_not_lost_on_failure(env, monkeypatch):
+    import pytest
+    env.rs.run_once(100)
+    env.intake.receive(from_event(EV_AT_BOT, CFG), now=101)
+    env.rs.run_once(102)
+    [b] = env.evals.outstanding()
+    write_transcript(env, f"[msg:{b.eval_id}] 候选")
+    def interrupted(*args):
+        raise RuntimeError("interrupted")
+    with monkeypatch.context() as patch:
+        patch.setattr(env.evals, "mark_delivered", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            env.rs.run_once(103)
+    assert env.relay.pending()[0]["msg_id"] == b.eval_id
+    env.rs.run_once(104)
+    with env.store.tx() as tx:
+        assert tx.get("thread", b.thread)["evaluating"]["delivered_at"] == 104

@@ -61,7 +61,7 @@ class Relay:
                     q = tx.kv_get("relay-queue") or []
                     tx.kv_set("relay-queue", [x for x in q if x["msg_id"] != head["msg_id"]])
                     tx.kv_set(f"relay-done:{head['msg_id']}", now)
-                on_seen(head)
+                    on_seen(head)  # 送达标记与出队一起提交，失败后仍可用同一回执确认。
                 continue
             if head["pasted_at"] is not None and now - head["pasted_at"] < CONFIRM_TIMEOUT_S:
                 return "ok"

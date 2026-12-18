@@ -566,3 +566,38 @@ def test_follow_up_input_lists_attachments(env):
     with env.store.tx() as tx:
         inp = next(i for i in env.tickets.load(tx, t.id).inputs if i.id == iid)
     assert "/att/om_f/img_2.png" in env.ex._input_text(inp)
+
+
+@pytest.mark.parametrize("action", ["pause", "stop"])
+def test_boundary_stop_during_prepare_does_not_start_cli(env, monkeypatch, action):
+    from person_bot.store import set_paused
+    t = make_ticket(env)
+    before = env.ex._task_text
+    def interrupt(ticket, trigger):
+        with env.store.tx() as tx:
+            if action == "stop":
+                env.tickets.stop(tx, t.id, by_person=True, now=102)
+            else:
+                set_paused(tx, True, 102)
+        return before(ticket, trigger)
+    monkeypatch.setattr(env.ex, "_task_text", interrupt)
+    env.ex.run_once(101)
+    assert not env.tmux.of("new")
+    assert not load(env, t.id).assignments
+    if action == "pause":
+        assert env.effects.due("launch", 200, 10)
+
+
+def test_boundary_retry_redelivers_the_original_input(env):
+    from person_bot.admin import Admin
+    from person_bot.views import Views
+    t = make_ticket(env)
+    env.ex.run_once(100)
+    iid = follow_up(env, t)
+    for i in range(9):
+        env.ex.run_once(110 + i * 100)
+    with env.store.tx() as tx:
+        assert Views._delivery_failed(load(env, t.id), tx.select("effect"))
+    Admin(env.store, None, env.tickets, clock=lambda: 1200, configs=env.configs).post("retry", {"ticket_id": t.id})
+    env.ex.run_once(1201)
+    assert len([c for c in env.tmux.of("paste") if iid in c[2]]) == 6

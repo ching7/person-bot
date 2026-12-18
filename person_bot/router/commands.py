@@ -37,6 +37,8 @@ class RouterCommands:
         items = body.get("items")
         if not isinstance(items, list) or not 1 <= len(items) <= 20 or not all(isinstance(i, dict) for i in items):
             return 400, {"error": "items 必须是 1–20 个决定组成的列表"}
+        # 人工接单只来自后台入口。不要信任模型给出的身份或工作树名称。
+        items = [{k: v for k, v in i.items() if k not in ("by_person", "worktree_name")} for i in items]
         return 200, {"results": self.evals.decide(body["eval_id"], items, now)}
 
     def _batched(self, tx, trigger: Trigger) -> bool:
@@ -99,6 +101,8 @@ class RouterCommands:
                         return 400, {"error": "工单在等选仓库或克隆中：仓库只由林晓在后台或私聊里选，不要问发起人"}
                     if t.attention is None or body.get("human_action") != t.attention.question:
                         return 400, {"error": "human_action 必须原样复制工单当前的问题"}
+                    if t.attention.trigger_id and not t.owns(t.attention.trigger_id):
+                        return 403, {"error": "提问对象不属于本工单"}
                     asker = self._trigger(tx, t.attention.trigger_id) if t.attention.trigger_id else source
                     k, text = key("attention", t.attention.id), t.attention.question  # 只发原问题，不接受改写
                     reply_to, channel = asker.source_ref, asker.threads[0]
@@ -106,6 +110,8 @@ class RouterCommands:
                         self.cards.waiting(tx, t.id, text, now)
                 elif purpose == "answer":
                     tid = body["trigger_id"]
+                    if not t.owns(tid):
+                        return 403, {"error": "回复对象不属于本工单"}
                     if not any(r.reply_to == tid for r in t.reports):
                         return 400, {"error": "worker 没有报告过对这条消息的回答"}
                     trig = self._trigger(tx, tid)

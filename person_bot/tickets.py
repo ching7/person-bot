@@ -233,7 +233,7 @@ class Tickets:
                           worker=t.worker.value, channel=web_channel or f"user:{owner}", purpose="attention", text=text,
                           reply_to=None, now=now, limit=len(text))
         if not web_channel:
-            tx.kv_set(f"repo-choice:{owner}", {"ticket_id": t.id, "candidates": candidates})
+            tx.kv_set(f"repo-choice:{owner}", {"ticket_id": t.id, "candidates": candidates, "at": now})
 
     def resolve_repo(self, tx: Tx, ticket_id: str, choice: dict, now: float) -> None:
         """人给等选仓库的工单做了选择：{"repo"} / {"directory"} / {"no_code"} / {"give_up"}。"""
@@ -293,6 +293,9 @@ class Tickets:
         if t.stopped_by_person:
             raise TicketStopped(ticket_id)
         trigger = Trigger.from_json(tx.get("trigger", trigger_id))
+        if trigger.source == "web" or any(ch.startswith("web:") for ch in t.channels):
+            if trigger.source != "web" or not set(trigger.threads).intersection(t.channels):
+                raise AttachRefused(ticket_id)
         for thread in trigger.threads:
             self.subscribe(tx, ticket_id, thread)
         if t.state == TicketState.ended:
@@ -338,6 +341,11 @@ class Tickets:
         self._log_person_input(tx, t, trigger, now)
         if owned:  # 白名单的人在工单话题里回了话：不再等回答（worker 觉得没答到会再问）
             self._answered(tx, t, "已收到回复，继续处理", now)
+        # 明确对 bot 说的追问：先发「正在处理」卡片再叫 worker，不让对方空等；worker 的 ack 稍后补在同一张卡片上
+        if (owned and self.cards is not None and trigger.actor_kind == ActorKind.person
+                and trigger.addressed in (Addressed.mention_bot, Addressed.direct)
+                and self.cards.uses_card(t.worker.value, trigger)):
+            self.cards.open(tx, trigger=trigger, ticket_id=t.id, worker=t.worker.value, ack="", now=now)
         if owned and notify and self.relay is not None:  # 告诉 router：这条后续消息已直接交给 worker
             from .router.cards import follow_up_card
             self.relay.enqueue(tx, f"fu-{trigger.id}", follow_up_card(t, trigger), "follow_up", {"ticket_id": t.id}, now)
@@ -403,6 +411,8 @@ class Tickets:
                              "`--owner-todo \"<要她做什么>\"` 单独报，程序才会提醒她；能自己做的就自己做完再报。")
         with self.store.tx() as tx:
             t = self.load(tx, ticket_id)
+            if report.reply_to and not t.owns(report.reply_to):
+                raise ValueError("回复对象不属于本工单")
             attention = t.attention
             if report.question:
                 if attention is None or attention.question != report.question:
@@ -550,7 +560,7 @@ class Tickets:
             return False
         if t.state != TicketState.open or t.waiting or not self._waits_for_person(t):
             return False
-        if any(x["ticket_id"] == ticket_id for x in self.open_owner_todos(tx)):
+        if any(x["ticket_id"] == ticket_id for x in self.open_owner_todos(tx) + (tx.kv_get("file-releases") or [])):
             return False
         a = t.assignments[-1] if t.assignments else None
         if a is not None and a.in_turn:
@@ -604,9 +614,11 @@ class Tickets:
             return None
         return "merged" if "merged" in states else "closed"
 
-    def handback(self, ticket_id: str, trigger_id: str, reason: str, now: float) -> None:
+    def handback(self, ticket_id: str, trigger_id: str, reason: str, now: float) -> bool:
         with self.store.tx() as tx:
             t = self.load(tx, ticket_id)
+            if t.state != TicketState.open or trigger_id == t.mandate.trigger_id or not t.owns(trigger_id):
+                return False
             t = replace(t, inputs=tuple(replace(i, handed_back=True) if i.trigger_id == trigger_id else i
                                         for i in t.inputs))
             self.save(tx, t)
@@ -616,6 +628,7 @@ class Tickets:
             if self.cards is not None:
                 self.cards.close(tx, trigger_id=trigger_id, reason="handback", now=now, ticket_id=ticket_id)
             self._release(tx, trigger_id)
+            return True
 
     def _release(self, tx: Tx, trigger_id: str) -> bool:
         """没有活工单还拥有这条消息时，把它放回研判队列。"""
@@ -644,8 +657,12 @@ class Tickets:
         assignments = t.assignments
         if assignments and assignments[-1].state != AssignmentState.ended:
             assignments = assignments[:-1] + (replace(assignments[-1], state=AssignmentState.ended, ended_at=now),)
-            self.effects.enqueue(tx, "cancel", ticket_id, {"ticket_id": ticket_id, "graceful": reason != "stopped"},
+            self.effects.enqueue(tx, "cancel", ticket_id, {"ticket_id": ticket_id, "assignment_id": assignments[-1].id,
+                                                          "graceful": reason != "stopped"},
                                  now)
+        for i in t.inputs:
+            if (tx.get("effect", "delivery:" + i.id) or {}).get("payload", {}).get("await_retry"):
+                self.effects.remove(tx, "delivery", i.id)
         self.save(tx, replace(t, state=TicketState.ended, ended_at=now, end_reason=reason, attention=None,
                               waiting=None, inputs=inputs, assignments=assignments))
         results = [r for r in t.reports if r.state != ReportState.waiting]
@@ -655,6 +672,28 @@ class Tickets:
         if self.cards is not None and reason != "completed":  # completed 的结果稍后由 router 发到卡片上
             self.cards.close(tx, ticket_id=ticket_id, reason=reason, now=now)
         return [i.trigger_id for i in returned if self._release(tx, i.trigger_id)]
+
+    def resume_deferred(self, tx: Tx, now: float) -> None:
+        pause = tx.kv_get("paused") or {}
+        pending = pause.pop("followups", [])
+        if not pending:
+            return
+        tx.kv_set("paused", pause)
+        config = self.configs.current()
+        for ticket_id, ident in pending:
+            row = tx.get("trigger", ident)
+            if not row or not tx.get("ticket", ticket_id):
+                continue
+            trigger = Trigger.from_json(row)
+            ticket = self.load(tx, ticket_id)
+            allowed = (trigger.actor_kind == ActorKind.person and config.is_whitelisted(trigger.actor)
+                       and config.is_whitelisted(ticket.mandate.actor) and not ticket.stopped_by_person
+                       and (trigger.chat_type != "group" or config.group(trigger.chat_id).receive != "off"))
+            if allowed:
+                self.attach(tx, ticket_id, ident, now)
+            tx.put("disposition", ident, {"trigger_id": ident, "result": "resumed" if allowed else "filtered",
+                                          "reason": "恢复处理后复核接续权限", "at": now,
+                                          "ticket_ids": [ticket_id] if allowed else []})
 
     def resume_or_reject(self, tx: Tx, ticket_id: str, trigger: Trigger, now: float) -> bool:
         t = self.load(tx, ticket_id)
@@ -830,6 +869,8 @@ class Tickets:
     def ack(self, ticket_id: str, trigger_id: str, text: str, now: float) -> bool:
         with self.store.tx() as tx:
             t = self.load(tx, ticket_id)
+            if not t.owns(trigger_id):
+                return False
             trigger = Trigger.from_json(tx.get("trigger", trigger_id))
             channel = trigger.threads[0] if trigger.threads[0] in t.subscriptions else t.channels[0]
             if self.cards is not None and self.cards.uses_card(t.worker.value, trigger):

@@ -64,17 +64,18 @@ def test_home_pending_review_and_kpis(env):
     assert h["health"]["state"] == "ok" and h["policy_version"] == 2
 
 
-def test_home_lists_active_tickets_and_evaluating_for_mascot(env):
-    """右下角立绘要的数据：router 正在研判几批、哪些工单在进行（哪种 CLI、什么阶段）。"""
+def test_home_lists_active_tickets_and_evaluating(env):
+    """后台概况：router 正在研判几批、哪些工单在进行（哪种 CLI、什么阶段）。"""
     t = trig("om_e", actor=ME, addressed=Addressed.mention_bot, chat="oc_g", thread="oc_g:om_e", at=NOW - 50)
     env.intake.receive(t, now=NOW - 50)
     env.evals.start_ready(NOW - 49)
     h = env.views.home()
+    assert "scene" not in h and h["build"] > 0
     assert h["evaluating"] == 1 and h["active"] == []
     tid = accept(env)
     h = env.views.home()
     [a] = h["active"]
-    assert a == {"id": tid, "short": "T-0001", "title": "查客户", "cli": "claude", "worker": "qa", "stage": a["stage"], "step": None}
+    assert a == {"id": tid, "short": "T-0001", "title": "查客户", "cli": "claude", "model": "", "worker": "qa", "stage": a["stage"], "step": None}
     assert a["stage"] in ("working", "queued")
     from person_bot.cards import Cards
     cards = Cards(env.store, env.effects, env.outbox)
@@ -219,6 +220,13 @@ def test_home_pending_has_choose_repo_card(env, tmp_path):
         env.tickets.save(tx, dataclasses.replace(env.tickets.load(tx, tid), waiting="cloning", attention=None))
     h = env.views.home()
     assert not [p for p in h["pending"] if p.get("ticket", {}).get("id") == tid]
+
+
+def test_router_failure_visible_even_when_tmux_is_alive(env):
+    env.views.router_info = lambda: {"failure": "Router 的 Claude 登录已失效", "token": SECRET}
+    assert env.views.home()["health"] == {"state": "degraded", "reasons": ["Router 的 Claude 登录已失效"]}
+    env.views.router_info = lambda: {"failure": None}
+    assert env.views.home()["health"]["state"] == "ok"
 
 
 def test_health_shows_repo_error(env):
@@ -467,3 +475,18 @@ def test_owner_dm_quick_replies_pick_one_of_two_options(env, said, choice):
 
 def test_home_carries_page_build_for_auto_reload(env):
     assert env.views.home(1.0)["build"] > 0
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_boundary_old_or_ambiguous_reply_cannot_release_a_file(env, ambiguous):
+    tid = accept(env)
+    with env.store.tx() as tx:
+        t = env.tickets.load(tx, tid)
+        if ambiguous:
+            env.tickets.add_owner_todo(tx, t, "确认需求", NOW-10)
+        env.tickets.add_owner_todo(tx, t, "是否放行文件", NOW-5,
+                                   options=("放行", "拒绝"), action={"type":"file","path":"/tmp/demo"})
+    env.intake.receive(trig("om_new", actor=ME, chat_type="p2p", text="同意", at=NOW if ambiguous else NOW-7), NOW)
+    with env.store.tx() as tx:
+        assert not tx.kv_get("file-releases")
+        assert len(env.tickets.open_owner_todos(tx)) == 1 + int(ambiguous)

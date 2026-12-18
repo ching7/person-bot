@@ -1,4 +1,4 @@
-"""worker 交付文件（pb file）：机器人身份把文件回复到工单的原话题，并在本人云空间按群名留档。
+"""worker 交付文件（pb file）：机器人身份把文件回复到工单的原话题，并在本人云空间按会话 ID 分组留档。
 
 可以直接发的条件：文件在本工单的工作目录里（本工单产出或修改的）、发往工单的原话题、没扫出敏感内容、不超过 20 MB。
 其余情况退回，让 worker 用 `pb report --owner-todo` 交给本人决定。
@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .ids import key, short
 from .model import Ticket
+from .store import is_paused
 
 log = logging.getLogger(__name__)
 
@@ -64,13 +65,15 @@ class Archive:
         except ValueError:
             raise RuntimeError((r.stderr or out or "lark-cli 没有输出").strip()[:200])
 
-    def _folder(self, reg: dict, name: str) -> str:
+    def _folder(self, reg: dict, name: str, chat_id: str | None) -> str:
         if not reg.get("root"):
             reg["root"] = self._token(self._cli(["+create-folder", "--name", ARCHIVE_ROOT_NAME]))
-        folders = reg.setdefault("folders", {})
-        if name not in folders:  # 新进的群第一次留档时建子文件夹
-            folders[name] = self._token(self._cli(["+create-folder", "--name", name, "--folder-token", reg["root"]]))
-        return folders[name]
+        # 旧 folders 按群名索引，无法证明历史授权归属。保留原记录，不复用旧目录。
+        folders = reg.setdefault("by_chat", {})
+        scope = f"group:{chat_id}" if chat_id else "private"
+        if scope not in folders:
+            folders[scope] = self._token(self._cli(["+create-folder", "--name", name, "--folder-token", reg["root"]]))
+        return folders[scope]
 
     @staticmethod
     def _token(resp: dict) -> str:
@@ -100,7 +103,7 @@ class Archive:
         name = re.sub(r"[/\\\n\r]", " ", chat).strip()[:80] or "未知会话"
         with self._lock:
             reg = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
-            folder = self._folder(reg, name)
+            folder = self._folder(reg, name, chat_id)
             if chat_id:
                 try:
                     self._grant(reg, folder, chat_id)
@@ -169,10 +172,13 @@ class FileDelivery:
             return 202, {"ok": True, "held": True, "note": HELD_NOTE}
         return self._publish(t, path, now, "worker")
 
-    def _publish(self, t: Ticket, path: Path, now: float, actor: str) -> tuple[int, dict]:
+    def _publish(self, t: Ticket, path: Path, now: float, actor: str, release: str | None = None) -> tuple[int, dict]:
+        send_key = key("file", t.id, path.name, release or repr(now))
         channel = t.channels[0]
         chat_id, _, root = channel.partition(":")
         with self.store.tx() as tx:
+            if is_paused(tx):
+                return 409, {"error": "已暂停处理，未发送文件"}
             chat = self.tickets.chat_name(tx, t) or chat_id
             group = (tx.get("trigger", t.mandate.trigger_id) or {}).get("chat_type") == "group"
             owner = self.tickets.configs.current().owner_open_id
@@ -189,15 +195,24 @@ class FileDelivery:
         if url:
             text = f"文件 {path.name}：{url}"
             with self.store.tx() as tx:
-                self.outbox.queue(tx, key=key("file", t.id, path.name, repr(now)), ticket_id=None, worker=None,
+                self.outbox.queue(tx, key=send_key, ticket_id=None, worker=None,
                                   channel=channel, purpose="notice", text=text, reply_to=None, now=now,
                                   limit=len(text))
-                self.tickets.event(tx, t, "file", now, actor, sent=True, name=path.name, bytes=path.stat().st_size,
+                if release:
+                    jobs = tx.kv_get("file-releases") or []
+                    for job in jobs:
+                        if job["todo_id"] == release:
+                            job["outbox_key"] = send_key
+                    tx.kv_set("file-releases", jobs)
+                self.tickets.event(tx, t, "file", now, actor, queued=True, name=path.name, bytes=path.stat().st_size,
                                    to="云文档链接", grant_error=error)
-            return 200, {"ok": True, "sent": path.name, "url": url,
-                         "note": "文件已传到云文档，链接已发到原话题。结果里不用再贴链接，也不要让人转发。"}
+            return 200, {"ok": True, "queued": path.name, "url": url,
+                         "note": "文件已传到云文档，原话题的链接已排队发送。结果里不用再贴链接，也不要让人转发。"}
         # 云文档不可用：退回发文件消息，保证对方拿得到
-        sent = self.api.send_file(root, path, uuid=key("file", t.id, path.name, repr(now)))
+        with self.store.tx() as tx:
+            if is_paused(tx):
+                return 409, {"error": "已暂停处理，未发送文件"}
+        sent = self.api.send_file(root, path, uuid=send_key)
         with self.store.tx() as tx:
             if sent.ok and sent.message_id:
                 tx.kv_set(f"feishu-reply-thread:{sent.message_id}", channel)
@@ -212,21 +227,40 @@ class FileDelivery:
         """处理本人已放行的文件（Tickets.finish_owner_todo 记在 kv 的 file-releases 里）：上传、发链接。"""
         with self.store.tx() as tx:
             queue = tx.kv_get("file-releases") or []
-            if queue:
-                tx.kv_set("file-releases", [])
+        processed = 0
         for job in queue:
-            with self.store.tx() as tx:
-                t = self.tickets.load(tx, job["ticket_id"])
             path = Path(job["path"])
-            code, out = (self._publish(t, path, now, "owner") if path.is_file()
-                         else (404, {"error": f"文件已不在原处：{path.name}"}))
-            if code == 200:  # 文件发出去了：还停在「受阻」等人的工单顺手收尾
-                with self.store.tx() as tx:
+            with self.store.tx() as tx:
+                if is_paused(tx):
+                    break
+                t = self.tickets.load(tx, job["ticket_id"])
+                if job.get("outbox_key"):
+                    receipt = tx.get("outbox", job["outbox_key"])
+                    if not receipt or receipt["state"] == "pending":
+                        continue
+                    ok = receipt["state"] == "sent"
+                    code, out = (200, {}) if ok else (502, {"error": "链接未送达"})
+                    self.tickets.event(tx, t, "file", now, "owner", sent=ok, name=path.name, to="云文档链接")
+                else:
+                    code = None
+            if code is None:
+                code, out = (self._publish(t, path, now, "owner", job["todo_id"]) if path.is_file()
+                             else (404, {"error": f"文件已不在原处：{path.name}"}))
+                if code == 409:
+                    break
+                if out.get("queued"):
+                    processed += 1
+                    continue
+            # 单项完成后再出队。发送途中中断不会清掉其他文件，也不会覆盖并发放行的记录。
+            with self.store.tx() as tx:
+                jobs = [x for x in tx.kv_get("file-releases") or [] if x["todo_id"] != job["todo_id"]]
+                tx.kv_set("file-releases", jobs)
+                if code == 200:
                     self.tickets.settle_after_owner(tx, t.id, now)
-            if code != 200:
-                text = f"{short(t.id, t.seq)} 的文件 {path.name} 放行后没发出去：{out.get('error')}"
-                with self.store.tx() as tx:
-                    self.outbox.queue(tx, key=key("file-release-fail", t.id, job["path"], repr(now)), ticket_id=None,
+                else:
+                    text = f"{short(t.id, t.seq)} 的文件 {path.name} 放行后没发出去：{out.get('error')}"
+                    self.outbox.queue(tx, key=key("file-release-fail", job["todo_id"]), ticket_id=None,
                                       worker=None, channel=f"user:{self.tickets.configs.current().owner_open_id}",
                                       purpose="notice", text=text, reply_to=None, now=now, limit=len(text))
-        return len(queue)
+            processed += 1
+        return processed

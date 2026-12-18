@@ -54,7 +54,7 @@ class World:
         return [q["text"] for q in self.outbox.queued]
 
     def reply(self, text, msg="m1"):
-        t = trig(msg, chat_type="p2p", text=text)
+        t = trig(msg, chat_type="p2p", text=text, at=self.now)
         with self.store.tx() as tx:
             return self.repairs.dm_reply(tx, t, SimpleNamespace(owner_open_id=ME), self.now)
 
@@ -150,3 +150,12 @@ def test_ordinary_dm_and_other_people_are_not_intercepted(store):
     other = trig("m9", actor="ou_other", chat_type="p2p", text="同意")
     with store.tx() as tx:
         assert w.repairs.dm_reply(tx, other, SimpleNamespace(owner_open_id=ME), w.now) is None
+
+
+def test_boundary_old_dm_does_not_approve_a_new_repair(store):
+    w = World(store, [BROKEN])
+    (rec,) = w.tick()
+    msg = trig("old", actor=ME, chat_type="p2p", text="同意", at=rec["at"] - 1)
+    with store.tx() as tx:
+        w.repairs.dm_reply(tx, msg, SimpleNamespace(owner_open_id=ME), w.now)
+    assert w.repairs.history()[0]["state"] == "pending"
