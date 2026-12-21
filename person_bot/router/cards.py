@@ -58,11 +58,16 @@ def follow_up_card(ticket: Ticket, trigger: Trigger) -> str:
             f"「{ticket.title}」：{(trigger.text or '')[:200]}\n只有对方明确要求停止时才用 pb route stop，其他情况不用处理。")
 
 
-def report_card(ticket: Ticket, report: Report, seq: int) -> str:
+def report_card(ticket: Ticket, report: Report, seq: int, private: bool = False) -> str:
+    """private：群工单的提问或受阻，程序已私聊林晓（这里只剩「回答某条消息」要 router 转达）。"""
     lines = [f"[msg:rp-{ticket.id}-{seq}] 工单 {short(ticket.id, ticket.seq)}（{ticket.id}）「{ticket.title}」"
              f"（{ticket.worker.value}，来源 {', '.join(ticket.channels)}）报告 {report.state.value}：{report.summary}"]
-    if ticket.attention:
+    if private:
+        lines.append("其中的提问或受阻说明已由程序私聊林晓，不要发到群里。")
+    elif ticket.attention:
         lines.append(f"待问的问题（attention 原样转发）：{ticket.attention.question}")
+    if report.recommend and not report.question and not private:
+        lines.append(f"worker 推荐的做法（转述受阻时带上）：{report.recommend}")
     if report.reply_to:
         lines.append(f"这是对 trigger {report.reply_to} 的回答（purpose=answer）。")
     lines.append("按规则用 pb reply 回复；dropped 不回复。")

@@ -4,6 +4,7 @@
 用法：
   pb ack --trigger <trigger_id> --text "<一句确认>"
   pb report <progress|ready|blocked|failed|dropped> --summary "…" [--question "…"] [--reply-to <id>] [--pr <链接>]
+            [--recommend "<你推荐怎么办，带一句理由>"]            （提问或报 blocked 时必填；群工单的问题和受阻详情只私聊林晓）
             [--owner-todo "<要林晓决定的那件事>" [--options "<选项一>|<选项二>"]]
                                                               （程序会私聊她并列进后台待处理，她二选一；给了选项时她的选择会送回给你）
   pb gap --kind <send_file|no_access|no_repo|need_decision|tool_missing|other> --text "<一句话：做不到什么、为什么>"
@@ -44,7 +45,8 @@ BLOCKING = [(r"(^|[;&|\s])sleep\s", "sleep 等待"), (r"while\s+(true|:)", "死�
 KEYS = {"--purpose": "purpose", "--ticket": "ticket_id", "--human-action": "human_action", "--action": "action",
         "--trigger": "trigger_id", "--text": "text", "--summary": "summary", "--question": "question",
         "--reply-to": "reply_to", "--pr": "pr", "--reason": "reason", "--thread": "thread",
-        "--note": "note", "--gitee": "gitee", "--ask": "ask", "--owner-todo": "owner_todo", "--kind": "kind", "--options": "owner_options"}
+        "--note": "note", "--gitee": "gitee", "--ask": "ask", "--owner-todo": "owner_todo", "--kind": "kind", "--options": "owner_options",
+        "--recommend": "recommend"}
 
 
 def post(path: str, body: dict, timeout: float = 10) -> tuple[int, dict]:

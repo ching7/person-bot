@@ -70,7 +70,22 @@ function mdHtml(src) {
   return out.join("");
 }
 
-if (typeof module !== "undefined") module.exports = { fmtDur, fmtPct, durUnit, durUnits, mdHtml };
+// 命令面板的模糊匹配：按顺序命中每个字符（子序列）。连续命中、词首命中加分，跳过的字符扣分；不中返回 -1
+function fuzzy(text, query) {
+  const t = String(text || "").toLowerCase(), q = String(query || "").toLowerCase().replace(/\s+/g, "");
+  if (!q) return 0;
+  let score = 0, from = 0, streak = 0;
+  for (const ch of q) {
+    const i = t.indexOf(ch, from);
+    if (i < 0) return -1;
+    streak = i === from && from > 0 ? streak + 1 : 0;
+    score += 1 + streak * 2 + (i === 0 || " /·#-_".includes(t[i - 1]) ? 3 : 0) - Math.min(i - from, 5) * 0.2;
+    from = i + 1;
+  }
+  return score;
+}
+
+if (typeof module !== "undefined") module.exports = { fmtDur, fmtPct, durUnit, durUnits, mdHtml, fuzzy };
 
 if (typeof window !== "undefined" && window.Vue) (function () {
   const { createApp, reactive, ref, computed, onMounted, onUnmounted, watch, nextTick } = Vue;
@@ -78,17 +93,36 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   const TOKEN = document.querySelector('meta[name="admin-token"]').content;
 
   // 主题三档：auto 跟随系统，light / dark 固定；默认 light。选择存 localStorage（读写都可能抛错，吞掉）
-  const THEMES = [["auto", "跟随系统"], ["light", "浅色"], ["dark", "深色"]];
+  const THEMES = [["auto", "跟随系统", "monitor"], ["light", "浅色", "sun"], ["dark", "深色", "moon"]];
   const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  const reduceMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   function loadTheme() {
     try { const t = localStorage.getItem("pb-theme"); return THEMES.some(([k]) => k === t) ? t : "light"; }
     catch (e) { return "light"; }
   }
   function saveTheme(t) { try { localStorage.setItem("pb-theme", t); } catch (e) { /* 不存也能用 */ } }
   const theme = Vue.ref(loadTheme());
-  const applyDark = () => document.documentElement.classList.toggle("dark", theme.value === "dark" || (theme.value === "auto" && mq.matches));
-  function setTheme(t) { theme.value = t; saveTheme(t); applyDark(); }
+  const applyDark = () => {
+    const dark = theme.value === "dark" || (theme.value === "auto" && mq.matches);
+    document.documentElement.classList.toggle("dark", dark);
+    const meta = document.querySelector('meta[name="theme-color"]');   // 浏览器标题栏、PWA 状态栏跟着换色
+    if (meta) meta.content = dark ? "#0F0F11" : "#F4F4F2";
+  };
+  // 切换时给全页加一小段颜色过渡（.theming），换完撤掉，平时不拖慢悬停之类的即时反馈
+  let themingTimer;
+  function setTheme(t) {
+    const root = document.documentElement;
+    theme.value = t; saveTheme(t);
+    if (!reduceMotion()) {
+      root.classList.add("theming");
+      clearTimeout(themingTimer); themingTimer = setTimeout(() => root.classList.remove("theming"), 360);
+    }
+    applyDark();
+  }
   applyDark(); mq.addEventListener("change", applyDark);
+  // 侧栏折叠成图标栏：状态存 localStorage
+  function loadSide() { try { return localStorage.getItem("pb-side") === "1"; } catch (e) { return false; } }
+  function saveSide(v) { try { localStorage.setItem("pb-side", v ? "1" : "0"); } catch (e) { /* 不存也能用 */ } }
 
   async function api(name, query) {
     const qs = query ? "?" + new URLSearchParams(Object.entries(query).filter(([, v]) => v !== "" && v != null)) : "";
@@ -110,6 +144,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   function copy(text) {
     navigator.clipboard.writeText(text).then(() => ElMessage.success("已复制"), () => ElMessage.error("复制失败"));
   }
+  const ticketJump = ref("");   // 命令面板选中一张工单：带着工单号去工单页搜索
   async function confirm(text) {
     try { await ElMessageBox.confirm(text, "确认", { confirmButtonText: "确定", cancelButtonText: "取消", type: "warning" }); return true; }
     catch (e) { return false; }
@@ -123,10 +158,105 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     approved: ["等待执行", "primary"], running: ["执行中", "primary"], rejected: ["已拒绝", "info"], resolved: ["已自行恢复", "info"] };
   const END = { completed: "已完成", merged: "PR 已合并", closed: "PR 已关闭", dropped: "无需处理", stopped: "已停止", failed: "失败" };
 
+  // ---- 图标：内联 SVG，24 网格、1.5 描边、颜色跟随文字 ----
+  const ICONS = {
+    inbox: '<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.8 4H7.2a2 2 0 0 0-1.7 1.1z"/>',
+    flask: '<path d="M9 3h6"/><path d="M10 3v6.5L4.6 18.4A1.7 1.7 0 0 0 6.1 21h11.8a1.7 1.7 0 0 0 1.5-2.6L14 9.5V3"/><path d="M7.6 15h8.8"/>',
+    ticket: '<path d="M3 9V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2a3 3 0 0 0 0 6v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a3 3 0 0 0 0-6z"/><path d="M14 5v2M14 11v2M14 17v2"/>',
+    chat: '<path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 8h8M8 12h5"/>',
+    chart: '<path d="M3 3v18h18"/><path d="M8 17v-5M13 17V8M18 17v-9"/>',
+    sliders: '<path d="M4 6h8M16 6h4M4 12h2M10 12h10M4 18h10M18 18h2"/><circle cx="14" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
+    search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+    refresh: '<path d="M20 11a8 8 0 0 0-14.3-4.3L4 8.5"/><path d="M4 4v4.5h4.5"/><path d="M4 13a8 8 0 0 0 14.3 4.3L20 15.5"/><path d="M20 20v-4.5h-4.5"/>',
+    chevron: '<path d="m9 6 6 6-6 6"/>',
+    external: '<path d="M7 17 17 7"/><path d="M8 7h9v9"/>',
+    check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    x: '<path d="M6 6l12 12M18 6 6 18"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    moon: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>',
+    monitor: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+    sidebar: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/>',
+    panel: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16"/>',
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+    keyboard: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    pencil: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
+    clip: '<path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/>',
+    download: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
+    pulse: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+    cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+    history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
+    pause: '<path d="M9 5v14M15 5v14"/>',
+    play: '<path d="M7 4.5v15l12-7.5z"/>',
+    users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.5a6.5 6.5 0 0 1 3.5 5.5"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+    text: '<path d="M5 6h14M5 10h14M5 14h9M5 18h6"/>',
+    done: '<circle cx="12" cy="12" r="9"/><path d="m8 12.5 3 3 5-6"/>',
+  };
+  const Icon = {
+    props: { name: String, size: { type: Number, default: 16 } },
+    setup: () => ({ ICONS }),
+    template: `<svg class="ic" :width="size" :height="size" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" v-html="ICONS[name] || ''"></svg>`,
+  };
+
+  // 数字变化时滚动过去（首页计数）；减少动态效果时直接换数
+  const Num = {
+    props: { value: Number },
+    setup(props) {
+      const shown = ref(0);
+      let raf = 0;
+      function tween(to) {
+        if (raf) cancelAnimationFrame(raf);
+        const from = shown.value;
+        if (to == null || isNaN(to) || from === to || typeof requestAnimationFrame === "undefined" || reduceMotion()) { shown.value = to || 0; return; }
+        const start = performance.now();
+        const step = (now) => {
+          const p = Math.min(1, (now - start) / 480), ease = 1 - Math.pow(1 - p, 3);
+          shown.value = Math.round(from + (to - from) * ease);
+          raf = p < 1 ? requestAnimationFrame(step) : 0;
+        };
+        raf = requestAnimationFrame(step);
+      }
+      onMounted(() => tween(props.value));
+      watch(() => props.value, tween);
+      onUnmounted(() => { if (raf) cancelAnimationFrame(raf); });
+      return { shown };
+    },
+    template: `<span class="num">{{ shown }}</span>`,
+  };
+
+  // 空状态：图标 + 一句话（表格的 #empty 插槽和各卡片共用）
+  const Empty = {
+    components: { Icon },
+    props: ["text", "icon"],
+    template: `<div class="empty"><span class="empty-ic"><Icon :name="icon || 'inbox'" :size="20"/></span><span>{{ text }}</span></div>`,
+  };
+
+  // 骨架屏：首屏数据没到时占位，替代「加载中…」
+  const Skeleton = {
+    props: ["kind"],
+    template: `
+<div class="sk" role="status" aria-label="加载中">
+  <template v-if="kind === 'home'">
+    <div class="sk-line w40"></div><div class="sk-block h132"></div>
+    <div class="sk-cols"><div class="sk-block h220"></div><div class="sk-block h220"></div></div>
+  </template>
+  <template v-else-if="kind === 'form'">
+    <div class="sk-line w30"></div><div class="sk-cols side"><div class="sk-block h220"></div><div class="sk-block h320"></div></div>
+  </template>
+  <template v-else>
+    <div class="sk-block sk-table"><i v-for="n in 9" :key="n"></i></div>
+  </template>
+</div>`,
+  };
+
   const Cmd = {
+    components: { Icon },
     props: ["text"],
     methods: { copy },
-    template: `<span class="cmd" v-if="text"><code :title="text">{{ text }}</code><button @click="copy(text)">复制</button></span>`,
+    template: `<span class="cmd" v-if="text"><code :title="text">{{ text }}</code><button @click="copy(text)" title="复制" aria-label="复制命令"><Icon name="copy" :size="13"/></button></span>`,
   };
 
   // 「选仓库」卡片：候选、搜索 Gitee 仓库、允许目录、不涉及代码、放弃（与林晓的飞书私聊先到者生效）
@@ -218,9 +348,16 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 <el-select :model-value="unit" @update:model-value="u => set(num, u)" size="small" aria-label="单位"><el-option v-for="[label, u] in units" :key="u" :label="label" :value="u"/></el-select></span>`,
   };
 
+  // 暂停 / 恢复处理：首页开关和命令面板共用，暂停前都要确认
+  async function setPaused(on) {
+    if (on && !(await confirm("暂停后不再派工、研判、投递和回话，消息照常接收。确认暂停？"))) return false;
+    await act("pause", { on }, on ? "已暂停处理" : "已恢复处理");
+    return true;
+  }
+
   // ---- 首页运行队列：与待处理共用刷新周期，明细按阶段展开 ----
   const QueueStatus = {
-    components: { Cmd },
+    components: { Cmd, Icon, Num, Empty },
     props: ["data", "counts", "now"],
     emits: ["refresh", "go"],
     setup(props, { emit }) {
@@ -254,11 +391,8 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       async function pause(on) {
         if (pausing.value) return;
         pausing.value = true;
-        try {
-          if (on && !(await confirm("暂停后不再派工、研判、投递和回话，消息照常接收。确认暂停？"))) return;
-          await act("pause", { on }, on ? "已暂停处理" : "已恢复处理");
-          emit("refresh");
-        } catch (e) { ElMessage.error("更新暂停状态失败，请刷新后重试"); }
+        try { if (await setPaused(on)) emit("refresh"); }
+        catch (e) { ElMessage.error("更新暂停状态失败，请刷新后重试"); }
         finally { pausing.value = false; }
       }
       // 明细放右侧抽屉：原地展开会把下面的待处理整块往下推
@@ -274,20 +408,23 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       return { slots, selected, pausing, stages, pause, fmtDur, fmtTime, drawerOpen, drawerSize, tabs, current };
     },
     template: `
-<section class="card queue-panel" aria-label="消息队列运行情况">
-  <div class="queue-head">
+<section class="card flow" aria-label="消息队列运行情况">
+  <div class="flow-head">
     <h2>运行队列</h2>
-    <el-tag disable-transitions size="small" :type="data.router.alive === true ? 'success' : data.router.alive === false ? 'danger' : 'info'">研判服务{{ data.router.alive === true ? '在线' : data.router.alive === false ? '离线' : '状态未知' }}</el-tag>
+    <span class="pill" :class="data.router.alive === true ? 'ok' : data.router.alive === false ? 'bad' : 'mute'"><i></i>研判服务{{ data.router.alive === true ? '在线' : data.router.alive === false ? '离线' : '状态未知' }}</span>
     <span v-if="data.router.relay_pending" class="queue-warning">{{ data.router.relay_pending }} 条消息待送达研判服务</span>
     <div class="queue-control"><span>{{ data.paused ? '已暂停处理' : '暂停处理' }}</span><el-switch :model-value="data.paused" :loading="pausing" :disabled="pausing" @change="pause" aria-label="暂停处理" class="warn-switch"/></div>
   </div>
   <p v-if="data.paused" class="queue-notice">已暂停派工、研判、投递和回话，消息仍会接收。关闭暂停后恢复处理。</p>
-  <div class="queue-stages">
-    <button v-for="(s, i) in stages" :key="s.key" class="queue-stage" :class="{selected: selected === s.key, active: s.count > 0, warning: s.warning}" aria-haspopup="dialog" @click="selected = s.key">
-      <span class="stage-label"><span class="stage-order">{{ i + 1 }}</span>{{ s.label }}<span class="stage-chevron">›</span></span>
-      <span class="stage-value">{{ s.count }}<small>{{ s.unit }}</small></span>
-      <span class="stage-hint">{{ s.warning ? '存在失败重试 · 点击查看' : s.hint }}</span>
-    </button>
+  <div class="flow-track">
+    <template v-for="(s, i) in stages" :key="s.key">
+      <span v-if="i" class="flow-link" :class="{live: stages[i - 1].count > 0}" aria-hidden="true"></span>
+      <button class="flow-stage" :class="{selected: selected === s.key, active: s.count > 0, warning: s.warning}" aria-haspopup="dialog" @click="selected = s.key">
+        <span class="stage-label"><span class="stage-order">{{ i + 1 }}</span>{{ s.label }}</span>
+        <span class="stage-value"><Num :value="s.count"/><small>{{ s.unit }}</small></span>
+        <span class="stage-hint">{{ s.warning ? '存在失败重试 · 点击查看' : s.hint }}</span>
+      </button>
+    </template>
   </div>
   <el-drawer v-model="drawerOpen" direction="rtl" :size="drawerSize" append-to-body class="queue-drawer" :title="(current.label || '') + '明细'">
     <el-radio-group v-model="selected" size="small" class="drawer-tabs" aria-label="切换阶段">
@@ -295,14 +432,14 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     </el-radio-group>
     <template v-if="selected === 'router'">
       <div class="router-info"><span class="muted">启动于 {{ fmtTime(data.router.started_at) }} · 重启 {{ data.router.restarts }} 次</span><Cmd :text="data.router.attach"/>
-        <div v-if="!data.router.problems.length" class="queue-empty">没有异常记录</div>
+        <Empty v-if="!data.router.problems.length" text="没有异常记录" icon="done"/>
         <div v-for="(p, i) in data.router.problems" :key="i" class="note">{{ fmtTime(p.at) }} {{ p.reason }}</div></div>
     </template>
     <template v-else-if="selected === 'working'">
       <div class="row"><span>当前 {{ counts.working || 0 }} 张工单执行中，{{ counts.queued || 0 }} 张排队，{{ counts.idle || 0 }} 张等待后续消息。</span><el-button size="small" @click="$emit('go', 'tickets')">查看工单</el-button></div>
     </template>
-    <template v-else>
-      <div v-if="!data[selected].length" class="queue-empty">当前没有{{ stages.find(s => s.key === selected).label }}的消息</div>
+    <template v-else-if="data[selected]">
+      <Empty v-if="!data[selected].length" :text="'当前没有' + current.label + '的消息'" icon="inbox"/>
       <div class="queue-items" v-else>
         <template v-if="selected === 'waiting'"><div class="queue-item" v-for="w in data.waiting" :key="w.thread"><b>{{ w.where }}</b><span>{{ w.count }} 条 · 等了 {{ fmtDur(now - w.since) }}{{ w.blocked_by_eval ? ' · 等上一批研判结束' : '' }}</span></div></template>
         <template v-else-if="selected === 'evaluating'"><div class="queue-item" v-for="e in data.evaluating" :key="e.eval_id"><b>{{ e.where }}</b><span>{{ e.count }} 条 · 已 {{ fmtDur(now - e.started_at) }}{{ e.delivered_at ? '' : ' · 未送达研判服务' }}</span></div></template>
@@ -311,18 +448,18 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       </div>
     </template>
   </el-drawer>
-  <div class="queue-foot">
+  <div class="flow-foot">
     <div class="queue-capacity"><span class="muted">执行槽位</span><span v-for="s in slots" :key="s.key" class="slot-pool" :title="s.label + '：' + s.used + ' 个回合在跑，上限 ' + s.limit + (s.used > s.limit ? '（借用了空闲的自动化槽位）' : '')">{{ s.label }}
       <span class="slot-cells" role="img" :aria-label="s.label + ' ' + s.used + ' / ' + s.limit"><i v-for="n in s.cells" :key="n" class="slot" :class="{on: n <= s.used, over: n > s.limit}"></i></span>
       <b>{{ s.used }} / {{ s.limit }}</b></span><el-button size="small" text @click="$emit('go', 'config/runtime')">调整</el-button></div>
-    <button class="router-link" aria-haspopup="dialog" @click="selected = 'router'">研判服务详情<span v-if="data.router.problems.length" class="queue-warning"> · {{ data.router.problems.length }} 条异常记录</span> ›</button>
+    <button class="router-link" aria-haspopup="dialog" @click="selected = 'router'">研判服务详情<span v-if="data.router.problems.length" class="queue-warning"> · {{ data.router.problems.length }} 条异常记录</span><Icon name="chevron" :size="13"/></button>
   </div>
 </section>`,
   };
 
   // ---- 待处理（首页） ----
   const Home = {
-    components: { Cmd, ChooseRepo, AnswerBox, QueueStatus },
+    components: { Cmd, ChooseRepo, AnswerBox, QueueStatus, Icon, Num, Empty, Skeleton },
     props: ["data", "loading", "updatedAt"],
     emits: ["refresh", "go"],
     setup(props, { emit }) {
@@ -341,38 +478,37 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         const n = c ? c.accepted + c.ignored : 0;
         return n ? `今天收到 ${n} 条候选：接 ${c.accepted} 条，忽略 ${c.ignored} 条` : "今天还没有收到候选";
       });
-      return { pendingTitle, cls, unavailableReason, run, probe, fmtDur, fmtPct, fmtTime, ago, WORKER, CLI_STATUS, candidatesText, emit };
+      // 成功率圆环：周长 2π·15；最近事件按结果上色
+      const ring = computed(() => { const r = props.data && props.data.week.success_rate; return ((r || 0) * 94.25).toFixed(1) + " 94.25"; });
+      const evCls = (r) => ({ "接单": "ok", "送入工单": "ok", "已拦下": "bad", "研判失败": "warn" })[r] || "";
+      return { pendingTitle, cls, unavailableReason, run, probe, fmtDur, fmtPct, fmtTime, ago, WORKER, CLI_STATUS, candidatesText, emit, ring, evCls };
     },
     template: `
-<div v-if="data">
-  <div class="homehead">
-    <div><div class="page-title-row"><h1>待处理</h1><div class="page-actions inline-actions" role="toolbar" aria-label="首页操作"><el-button size="small" :loading="loading" @click="$emit('refresh')">刷新</el-button></div></div>
-      <p class="sub">{{ data.pending.length ? data.pending.length + ' 件事等你决定' : '没有等你处理的事' }} · 规则版本 v{{ data.policy_version }}</p></div>
-    <div class="row home-refresh"><span class="muted fs12">{{ fmtTime(updatedAt) }} 更新 · 每 10 秒刷新</span>
-    <el-tag disable-transitions :type="data.health.state === 'ok' ? 'success' : data.health.state === 'paused' ? 'warning' : 'danger'" round>
-      ● {{ data.health.state === 'ok' ? '运行正常' : data.health.reasons.join(' · ') }}</el-tag></div>
+<div v-if="data" class="page home-page">
+  <div class="hero">
+    <span class="hero-mark" :class="{busy: data.pending.length}"><Icon :name="data.pending.length ? 'inbox' : 'done'" :size="22"/></span>
+    <div class="hero-text">
+      <h2 class="hero-title"><template v-if="data.pending.length"><Num :value="data.pending.length"/> 件事等你决定</template><template v-else>没有等你处理的事</template></h2>
+      <p class="sub">{{ candidatesText }} · 规则版本 v{{ data.policy_version }}</p>
+    </div>
+    <div class="page-actions inline-actions" role="toolbar" aria-label="首页操作"><el-button size="small" :loading="loading" @click="$emit('refresh')"><Icon name="refresh" :size="14"/>刷新</el-button></div>
   </div>
   <QueueStatus :data="data.queue" :counts="data.counts" :now="data.now" @refresh="$emit('refresh')" @go="(r) => $emit('go', r)"/>
-  <div class="home">
-    <div class="home-primary">
-      <h2 v-if="data.pending.length" class="section-title">需要你处理 <span class="muted">{{ data.pending.length }}</span></h2>
-      <div v-if="!data.pending.length" class="card banner home-banner"><span class="okdot"></span><div><div class="t">没有等你处理的事</div>
-        <div class="s">{{ candidatesText }}</div></div></div>
-      <div class="home-work" :class="{'has-pending': data.pending.length}">
-      <template v-if="!data.pending.length">
-        <div class="card pad done">
-          <h3>最近 48 小时完成 <a @click="emit('go', 'tickets')">全部工单 ›</a></h3>
-          <div v-if="!data.recent_done.length" class="muted">最近 48 小时没有完成的工单</div>
-          <div v-for="r in data.recent_done" :key="r.id" class="drow">
-            <span class="wtag" :class="'w-' + r.worker">{{ WORKER[r.worker] }}</span>
-            <div class="r1"><div class="ell">{{ r.title }}<template v-if="r.result"> · {{ r.result }}</template></div>
-              <div class="m ell">{{ r.who }} · {{ r.where }} · 耗时 {{ fmtDur(r.worker_s) }}</div></div>
-            <span class="time">{{ r.when }}</span></div>
-        </div>
-      </template>
+  <div class="bento">
+    <section class="b-work" :class="{'has-pending': data.pending.length}">
+      <h2 v-if="data.pending.length" class="section-title">需要你处理 <span class="count">{{ data.pending.length }}</span></h2>
+      <div v-if="!data.pending.length" class="card pad done">
+        <h3>最近 48 小时完成 <a @click="emit('go', 'tickets')">全部工单<Icon name="chevron" :size="12"/></a></h3>
+        <Empty v-if="!data.recent_done.length" text="最近 48 小时没有完成的工单" icon="ticket"/>
+        <div v-for="r in data.recent_done" :key="r.id" class="drow">
+          <span class="wtag" :class="'w-' + r.worker">{{ WORKER[r.worker] }}</span>
+          <div class="r1"><div class="ell">{{ r.title }}<template v-if="r.result"> · {{ r.result }}</template></div>
+            <div class="m ell">{{ r.who }} · {{ r.where }} · 耗时 {{ fmtDur(r.worker_s) }}</div></div>
+          <span class="time">{{ r.when }}</span></div>
+      </div>
       <div v-for="p in data.pending" :key="p.todo_id || p.msg_id || (p.ticket && p.ticket.id) || p.decision_id || p.key" class="todo" :class="cls(p)">
         <div class="top">
-          <el-tag disable-transitions size="small" :type="cls(p) === 'bad' ? 'danger' : cls(p) === 'warn' ? 'warning' : cls(p) === 'info' ? 'info' : 'primary'">{{ pendingTitle(p) }}</el-tag>
+          <el-tag disable-transitions size="small" class="st" :type="cls(p) === 'bad' ? 'danger' : cls(p) === 'warn' ? 'warning' : cls(p) === 'info' ? 'info' : 'primary'">{{ pendingTitle(p) }}</el-tag>
           <b v-if="p.ticket && p.ticket.short">#{{ p.ticket.short }} {{ p.ticket.title }}</b>
           <b v-else-if="p.kind === 'unavailable'">{{ p.where }} · {{ p.trigger_ids.length }} 条消息</b>
           <b v-else-if="p.kind === 'outbox'">{{ p.purpose }} 回复</b>
@@ -384,26 +520,28 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         <div class="q" v-else-if="p.kind === 'owner_todo'">{{ p.text }}<div class="muted" v-if="p.where">来自：{{ p.where }}</div></div>
         <div class="q" v-else-if="p.kind === 'stalled'">已经 {{ fmtDur(data.now - p.since) }} 没有任何活动（工具调用、步骤汇报），可能卡住，也可能在跑长命令。attach 进去看一眼。
           <div class="mono muted" v-if="p.error">画面报错：{{ p.error }}</div></div>
-        <div class="q" v-else-if="p.kind === 'answer' || p.kind === 'choose_repo'">{{ p.ticket.question }}</div>
+        <div class="q" v-else-if="p.kind === 'answer' || p.kind === 'choose_repo'">{{ p.ticket.question }}
+          <div class="muted" v-if="p.kind === 'answer' && p.ticket.recommend">推荐：{{ p.ticket.recommend }}</div></div>
         <div class="q" v-else-if="p.kind === 'review'">PR：<span class="mono">{{ p.ticket.prs.join('、') }}</span>
           <div class="muted" v-if="p.ticket.summary">{{ p.ticket.summary }}</div></div>
-        <div class="q" v-else-if="p.ticket && p.ticket.summary">{{ p.ticket.summary }}</div>
+        <div class="q" v-else-if="p.ticket && p.ticket.summary">{{ p.ticket.summary }}
+          <div class="muted" v-if="p.kind === 'blocked' && p.ticket.recommend">推荐：{{ p.ticket.recommend }}</div></div>
         <div class="q mono" v-else-if="p.kind === 'outbox'">{{ p.error }}</div>
         <div class="q" v-else-if="p.kind === 'unavailable'">原因：{{ unavailableReason(p.reason) }}</div>
         <ChooseRepo v-if="p.kind === 'choose_repo'" :p="p" @done="$emit('refresh')" class="stack"/>
         <AnswerBox v-if="p.kind === 'answer'" :p="p" @done="$emit('refresh')" class="stack"/>
         <div class="row">
           <template v-if="p.kind === 'review'">
-            <el-button type="primary" size="small" tag="a" :href="p.ticket.prs[0]" target="_blank">↗ 打开 PR</el-button>
-            <el-button size="small" @click="run('end', {ticket_id: p.ticket.id}, '已结束', '确认结束这张工单？')">✓ 结束工单</el-button>
+            <el-button type="primary" size="small" tag="a" :href="p.ticket.prs[0]" target="_blank"><Icon name="external" :size="14"/>打开 PR</el-button>
+            <el-button size="small" @click="run('end', {ticket_id: p.ticket.id}, '已结束', '确认结束这张工单？')"><Icon name="check" :size="14"/>结束工单</el-button>
           </template>
           <template v-if="p.kind === 'blocked' || p.kind === 'failed' || p.kind === 'delivery' || p.kind === 'stalled'">
-            <el-button type="primary" size="small" @click="run('retry', {ticket_id: p.ticket.id}, '已安排重试')">↻ 重试</el-button>
+            <el-button type="primary" size="small" @click="run('retry', {ticket_id: p.ticket.id}, '已安排重试')"><Icon name="refresh" :size="14"/>重试</el-button>
           </template>
           <Cmd v-if="p.ticket && p.ticket.attach" :text="p.ticket.attach" />
           <el-button v-if="p.ticket && p.ticket.id" size="small" text @click="run('stop', {ticket_id: p.ticket.id}, '已停止', '停止后这张工单不再接收消息，确认？')">停止</el-button>
           <template v-if="p.kind === 'unavailable'">
-            <el-button type="primary" size="small" @click="run('requeue', {trigger_ids: p.trigger_ids, decision_id: p.decision_id}, '已重新排队研判')">↻ 重新研判</el-button>
+            <el-button type="primary" size="small" @click="run('requeue', {trigger_ids: p.trigger_ids, decision_id: p.decision_id}, '已重新排队研判')"><Icon name="refresh" :size="14"/>重新研判</el-button>
             <el-button size="small" text @click="run('dismiss', {decision_id: p.decision_id}, '已忽略')">忽略</el-button>
           </template>
           <template v-if="p.kind === 'owner_todo'">
@@ -411,45 +549,51 @@ if (typeof window !== "undefined" && window.Vue) (function () {
             <el-button size="small" @click="run('owner-todo-done', {todo_id: p.todo_id, choice: 1}, '已按「' + p.options[1] + '」处理')">{{ p.options[1] }}</el-button>
           </template>
           <template v-if="p.kind === 'relay'">
-            <el-button type="primary" size="small" @click="run('relay-retry', {msg_id: p.msg_id}, '已重新送给 router')">↻ 重新送给 router</el-button>
+            <el-button type="primary" size="small" @click="run('relay-retry', {msg_id: p.msg_id}, '已重新送给 router')"><Icon name="refresh" :size="14"/>重新送给 router</el-button>
             <el-button size="small" text @click="run('relay-dismiss', {msg_id: p.msg_id}, '已忽略')">忽略</el-button>
           </template>
           <template v-if="p.kind === 'outbox'">
-            <el-button type="primary" size="small" @click="run('outbox-retry', {key: p.key}, '已安排重发')">↻ 重试</el-button>
+            <el-button type="primary" size="small" @click="run('outbox-retry', {key: p.key}, '已安排重发')"><Icon name="refresh" :size="14"/>重试</el-button>
             <el-button size="small" text @click="run('outbox-drop', {key: p.key}, '已丢弃', '丢弃后这条回复不再发送，确认？')">丢弃</el-button>
           </template>
         </div>
       </div>
-      </div>
-      <div class="mini home-stats"><h3>今日概览 <a @click="$emit('go','stats')">统计 ›</a></h3>
-        <div class="home-stats-body"><div class="k2"><div><div class="n">{{ data.today.tickets }}</div><div class="l">工单</div></div>
+    </section>
+    <section class="card pad b-stats"><h3>今日概览 <a @click="$emit('go','stats')">统计<Icon name="chevron" :size="12"/></a></h3>
+      <div class="kpis">
+        <div class="kpi"><div class="n"><Num :value="data.today.tickets"/></div><div class="l">今日工单</div></div>
+        <div class="kpi with-ring"><svg class="ring" viewBox="0 0 36 36" width="40" height="40" aria-hidden="true"><circle class="ring-bg" cx="18" cy="18" r="15"/><circle class="ring-fg" cx="18" cy="18" r="15" :stroke-dasharray="ring"/></svg>
           <div><div class="n">{{ fmtPct(data.week.success_rate) }}</div><div class="l">7 天成功率</div></div></div>
-        <table class="dur"><tr><th class="muted">近 7 天耗时</th><th class="muted">平均</th><th class="muted">P95</th></tr>
-          <tr><td>router</td><td><b>{{ fmtDur(data.week.router_avg) }}</b></td><td><b>{{ fmtDur(data.week.router_p95) }}</b></td></tr>
-          <tr><td>worker</td><td><b>{{ fmtDur(data.week.worker_avg) }}</b></td><td><b>{{ fmtDur(data.week.worker_p95) }}</b></td></tr></table></div>
       </div>
-    </div>
-    <div class="home-aside">
-      <div class="mini"><h3>最近事件 <span class="muted fs12">最近 {{ data.queue.events.length }} 条</span></h3>
-        <div class="events home-events"><div v-for="(e, i) in data.queue.events" :key="i"><time class="muted mono">{{ fmtTime(e.at) }}</time><span>{{ e.result }}<span v-if="e.reason" class="muted"> · {{ e.reason }}</span></span></div>
-          <div v-if="!data.queue.events.length" class="queue-empty">还没有事件</div></div>
-        <div class="event-note">已忽略 {{ data.queue.duplicates }} 次重复推送</div>
-      </div>
-      <div class="mini"><h3>本机 CLI <span><span v-if="data.clis.length" class="muted fs12" title="每小时自动探测，worker 用的 CLI 会真跑一个回合">{{ ago(Math.max(...data.clis.map(c => c.at || 0))) }}</span><el-button size="small" text @click="probe">↻ 探测</el-button><a @click="$emit('go','config/agents')">详情 ›</a></span></h3>
-        <div class="clis"><div v-for="c in data.clis" :key="c.name" :class="'s-' + c.status" :title="[c.identity, c.work, c.detail].filter(Boolean).join(' · ')">{{ c.name }}<span class="v">{{ c.status === 'ok' ? (c.version || '').replace(/^[^0-9]*/, '').split(/[ ,]/)[0] : CLI_STATUS[c.status] }}</span></div></div>
-      </div>
-    </div>
+      <table class="dur"><tr><th>近 7 天耗时</th><th>平均</th><th>P95</th></tr>
+        <tr><td>router</td><td><b>{{ fmtDur(data.week.router_avg) }}</b></td><td><b>{{ fmtDur(data.week.router_p95) }}</b></td></tr>
+        <tr><td>worker</td><td><b>{{ fmtDur(data.week.worker_avg) }}</b></td><td><b>{{ fmtDur(data.week.worker_p95) }}</b></td></tr></table>
+    </section>
+    <section class="card pad b-cli"><h3>本机 CLI <span class="h3-tools"><span v-if="data.clis.length" class="muted fs12" title="每小时自动探测，worker 用的 CLI 会真跑一个回合">{{ ago(Math.max(...data.clis.map(c => c.at || 0))) }}</span><el-button size="small" text @click="probe"><Icon name="refresh" :size="13"/>探测</el-button><a @click="$emit('go','config/agents')">详情<Icon name="chevron" :size="12"/></a></span></h3>
+      <div class="clis"><div v-for="c in data.clis" :key="c.name" :class="'s-' + c.status" :title="[c.identity, c.work, c.detail].filter(Boolean).join(' · ')"><i></i><b>{{ c.name }}</b><span class="v">{{ c.status === 'ok' ? (c.version || '').replace(/^[^0-9]*/, '').split(/[ ,]/)[0] : CLI_STATUS[c.status] }}</span></div></div>
+    </section>
+    <section class="card b-events"><h3>最近事件 <span class="muted fs12">最近 {{ data.queue.events.length }} 条</span></h3>
+      <div class="events home-events"><div v-for="(e, i) in data.queue.events" :key="i" class="ev" :class="evCls(e.result)"><time class="mono">{{ fmtTime(e.at) }}</time><span><b>{{ e.result }}</b><span v-if="e.reason" class="muted"> · {{ e.reason }}</span></span></div>
+        <Empty v-if="!data.queue.events.length" text="还没有事件" icon="pulse"/></div>
+      <div class="event-note">已忽略 {{ data.queue.duplicates }} 次重复推送</div>
+    </section>
   </div>
 </div>
-<div v-else-if="loading" class="loading">加载中…</div>`,
+<Skeleton v-else-if="loading" kind="home"/>`,
   };
 
   // ---- 翻页列表首屏可见：表格最大高度 = 视口剩下的高度（留出翻页条和底部留白）；行多了在表格内滚动、表头不动。
   // 重算时机：表格出现、每次读完数据、窗口变化、表格上方的筛选行高度变化（ResizeObserver） ----
-  const LIST_RESERVE = 92;  // 翻页条 16 + 28，.main 底部留白 48
+  const LIST_RESERVE = 66;  // 翻页条 12 + 32，.main 底部留白 20，再留 2 给边线
   function useFillHeight(data) {
     const box = ref(null), head = ref(null), height = ref(480);
-    const fit = () => { if (box.value) height.value = Math.max(240, Math.floor(window.innerHeight - box.value.getBoundingClientRect().top - LIST_RESERVE)); };
+    // 内容区（.main）自己滚动：底边取它的下沿；窄屏底部有标签栏时也就不会被挡住
+    const fit = () => {
+      if (!box.value) return;
+      const host = box.value.closest(".main");
+      const bottom = host ? host.getBoundingClientRect().bottom : window.innerHeight;
+      height.value = Math.max(240, Math.floor(bottom - box.value.getBoundingClientRect().top - LIST_RESERVE));
+    };
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => fit());
     watch(box, fit);
     watch(data, () => nextTick(fit));
@@ -486,9 +630,10 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 
   // ---- 工单 ----
   const Tickets = {
-    components: { Pager },
+    components: { Pager, Icon, Empty, Skeleton },
     setup() {
-      const q = reactive({ state: "", worker: "", directory: "", search: "" });
+      const q = reactive({ state: "", worker: "", directory: "", search: ticketJump.value });
+      ticketJump.value = "";
       const pg = reactive({ page: 1, size: 10 });
       const data = ref(null), loading = ref(false), loadError = ref("");
       let timer, debounce = null, request = 0, active = true;
@@ -511,6 +656,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         pg.page = 1; ++request; loading.value = false;
         clearTimeout(debounce); debounce = setTimeout(load, 300);
       });
+      watch(ticketJump, (v) => { if (v) { q.search = v; ticketJump.value = ""; } });   // 已在工单页时从命令面板跳过来
       onMounted(() => {
         load();
         timer = setInterval(() => { if (!loading.value && debounce === null) load(); }, 5000);
@@ -522,7 +668,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       return { q, pg, data, loading, loadError, load, turn, run, copy, box, head, height, fmtDur, fmtTime, WORKER, END, STAGE_TYPE };
     },
     template: `
-<div class="listpage"><h1>工单</h1><p class="sub">每个工单 = 一个 tmux 会话 + 一个工作目录 · 每 5 秒自动刷新</p>
+<div class="page listpage"><p class="sub">每个工单 = 一个 tmux 会话 + 一个工作目录 · 每 5 秒自动刷新</p>
   <div v-if="loadError" class="refresh-error" role="alert"><span>{{ loadError }}</span><el-button size="small" :loading="loading" @click="load">重试</el-button></div>
   <div class="row filters" ref="head">
     <el-select v-model="q.state" placeholder="全部状态" clearable class="w140">
@@ -533,32 +679,32 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       <el-option v-for="(l, k) in WORKER" :key="k" :label="l" :value="k"/></el-select>
     <el-select v-model="q.directory" placeholder="全部目录" clearable class="w220">
       <el-option v-for="d in (data ? data.directories : [])" :key="d" :label="d" :value="d"/></el-select>
-    <el-input v-model="q.search" placeholder="搜索标题 / 工单号" clearable class="grow"/>
+    <el-input v-model="q.search" placeholder="搜索标题 / 工单号" clearable class="grow" data-filter><template #prefix><Icon name="search" :size="14"/></template></el-input>
   </div>
-  <div v-if="data" class="tbl" ref="box"><el-table :data="data.rows" :max-height="height" stripe empty-text="没有工单">
+  <div v-if="data" class="tbl" ref="box"><el-table :data="data.rows" :max-height="height"><template #empty><Empty text="没有符合条件的工单" icon="ticket"/></template>
     <el-table-column label="工单" min-width="150"><template #default="{row}"><div class="ell2" :title="'#' + row.short + ' ' + row.title"><b>#{{ row.short }}</b> {{ row.title }}</div><div class="muted fs12 ell">{{ fmtTime(row.created_at) }} · {{ row.category }}</div></template></el-table-column>
     <el-table-column label="发起" prop="who" width="120" show-overflow-tooltip/>
     <el-table-column label="worker · CLI" width="110"><template #default="{row}"><el-tooltip placement="top"><template #content>接单时的启动设置<br>模型：{{ row.model || '跟随 CLI 默认' }}<br>思考强度：{{ row.effort || '跟随 CLI 默认' }}<br>实际值尚未由 CLI 回报</template><span>{{ WORKER[row.worker] }} · {{ row.cli }}</span></el-tooltip></template></el-table-column>
     <el-table-column label="目录" min-width="130"><template #default="{row}"><div class="mono ell lead" :title="row.directory"><bdi>{{ row.directory || '—' }}</bdi></div><div v-if="row.from_gitee" class="note">来自 Gitee 自动拉取</div></template></el-table-column>
-    <el-table-column label="状态" width="96"><template #default="{row}"><el-tag disable-transitions size="small" :type="STAGE_TYPE[row.stage]">{{ row.stage === 'ended' ? (END[row.end_reason] || '已结束') : row.stage_label }}</el-tag></template></el-table-column>
-    <el-table-column label="研判 / worker" width="110"><template #default="{row}"><span class="muted">{{ fmtDur(row.router_s) }}</span> / {{ fmtDur(row.worker_s) }}</template></el-table-column>
+    <el-table-column label="状态" width="96"><template #default="{row}"><el-tag disable-transitions size="small" class="st" :type="STAGE_TYPE[row.stage]">{{ row.stage === 'ended' ? (END[row.end_reason] || '已结束') : row.stage_label }}</el-tag></template></el-table-column>
+    <el-table-column label="研判 / worker" width="110" class-name="nw"><template #default="{row}"><span class="muted">{{ fmtDur(row.router_s) }}</span> / {{ fmtDur(row.worker_s) }}</template></el-table-column>
     <el-table-column label="产出" width="80"><template #default="{row}"><a v-for="p in row.prs" :key="p" :href="p" target="_blank" :title="p" class="mono pr-link ell">{{ p.split('/').slice(-1)[0] ? 'PR !' + p.split('/').slice(-1)[0] : p }}</a><span v-if="!row.prs.length" class="muted">—</span></template></el-table-column>
     <el-table-column label="" width="180" fixed="right"><template #default="{row}"><div class="acts">
-      <el-tooltip v-if="row.attach && row.session_alive" :content="'复制 ' + row.attach" placement="top"><el-button size="small" text @click="copy(row.attach)">⧉ attach</el-button></el-tooltip>
+      <el-tooltip v-if="row.attach && row.session_alive" :content="'复制 ' + row.attach" placement="top"><el-button size="small" text @click="copy(row.attach)"><Icon name="copy" :size="13"/>attach</el-button></el-tooltip>
       <template v-if="row.stage !== 'ended'">
         <el-button size="small" text type="primary" @click="run('retry', row.id, '已安排重试')">重试</el-button>
         <el-button size="small" text @click="run('stop', row.id, '已停止', '停止后这张工单不再接收消息，确认？')">停止</el-button></template>
       <el-button v-else-if="row.session_alive" size="small" text @click="run('close-session', row.id, '已关闭会话', '关闭这张工单的 tmux 会话？里面的终端内容会丢掉，工单记录和代码改动不受影响。')">关闭会话</el-button>
     </div></template></el-table-column>
   </el-table></div>
-  <div v-else class="loading">加载中…</div>
+  <Skeleton v-else/>
   <div v-if="data" class="footbar"><Pager :total="data.total" :page="pg.page" :size="pg.size" @change="turn"/></div>
 </div>`,
   };
 
   // ---- 对话摘要 ----
   const Conversations = {
-    components: { Pager },
+    components: { Pager, Empty, Skeleton },
     setup() {
       const data = ref(null);
       const pg = reactive({ page: 1, size: 10 });
@@ -570,17 +716,17 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       return { data, pg, turn, box, height, fmtTime, type };
     },
     template: `
-<div class="listpage"><h1>对话摘要</h1><p class="sub">只存摘要：谁、何时、哪类问题、结果。不显示消息原文。</p>
-  <div v-if="data" class="tbl" ref="box"><el-table :data="data.rows" :max-height="height" stripe empty-text="还没有消息">
+<div class="page listpage"><p class="sub">只存摘要：谁、何时、哪类问题、结果。不显示消息原文。</p>
+  <div v-if="data" class="tbl" ref="box"><el-table :data="data.rows" :max-height="height"><template #empty><Empty text="还没有消息" icon="chat"/></template>
     <el-table-column label="时间" width="110"><template #default="{row}">{{ fmtTime(row.at) }}</template></el-table-column>
     <el-table-column label="谁" prop="who" width="130"/>
     <el-table-column label="在哪" min-width="160"><template #default="{row}"><a v-if="row.chat" class="group-link" :href="'#config/groups/' + row.chat" title="打开这个群的设置">{{ row.where }}</a><template v-else>{{ row.where }}</template> <span class="muted">· {{ row.how }}</span></template></el-table-column>
     <el-table-column label="问题类型" prop="category" width="120"/>
-    <el-table-column label="研判结果" width="120"><template #default="{row}"><el-tag disable-transitions size="small" :type="type(row.result)">{{ row.result }}</el-tag></template></el-table-column>
+    <el-table-column label="研判结果" width="120"><template #default="{row}"><el-tag disable-transitions size="small" class="st" :type="type(row.result)">{{ row.result }}</el-tag></template></el-table-column>
     <el-table-column label="说明" prop="reason" min-width="140"/>
     <el-table-column label="工单" width="90"><template #default="{row}">{{ row.ticket ? '#' + row.ticket : '—' }}</template></el-table-column>
   </el-table></div>
-  <div v-else class="loading">加载中…</div>
+  <Skeleton v-else/>
   <div v-if="data" class="footbar"><Pager :total="data.total" :page="pg.page" :size="pg.size" @change="turn"/></div>
 </div>`,
   };
@@ -588,7 +734,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   // ---- 统计 ----
   const STAT_GROUPS = [["by_worker", "按 worker 类型", "worker 类型"], ["by_cli", "按 CLI", "CLI"], ["by_person", "按人", "发起人"], ["by_directory", "按目录", "目录"]];
   const Stats = {
-    components: { Pager },
+    components: { Pager, Icon, Empty, Skeleton },
     setup() {
       const days = ref(7), data = ref(null), group = ref("by_worker");
       const load = async () => { data.value = await api("stats", { days: days.value }); };
@@ -600,22 +746,22 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       return { days, data, group, max, list, box, height, STAT_GROUPS, fmtDur, fmtPct, WORKER };
     },
     template: `
-<div><div class="homehead"><div><h1>统计</h1><p class="sub">按结束时间统计；成功＝已完成或 PR 已合并</p></div></div>
+<div class="page stats-page"><div class="pagehead"><p class="sub">按结束时间统计；成功＝已完成或 PR 已合并</p>
   <div class="page-actions" role="toolbar" aria-label="统计操作">
-    <el-button size="small" tag="a" :href="'/api/stats.csv?days=' + days" download="person-bot-stats.csv">↓ 导出 CSV</el-button>
     <el-radio-group v-model="days" size="small"><el-radio-button :value="7">7 天</el-radio-button><el-radio-button :value="30">30 天</el-radio-button><el-radio-button :value="90">90 天</el-radio-button></el-radio-group>
-  </div>
+    <el-button size="small" tag="a" :href="'/api/stats.csv?days=' + days" download="person-bot-stats.csv"><Icon name="download" :size="14"/>导出 CSV</el-button>
+  </div></div>
   <template v-if="data">
   <div class="grid4">
-    <div class="card pad"><div class="n">{{ data.kpi.tickets }}</div><div class="l">工单</div></div>
-    <div class="card pad"><div class="n">{{ fmtPct(data.kpi.success_rate) }}</div><div class="l">成功率</div></div>
-    <div class="card pad"><div class="n">{{ fmtDur(data.kpi.router_avg) }} / {{ fmtDur(data.kpi.router_p95) }}</div><div class="l">研判耗时 平均 / P95</div></div>
-    <div class="card pad"><div class="n">{{ fmtDur(data.kpi.worker_avg) }} / {{ fmtDur(data.kpi.worker_p95) }}</div><div class="l">worker 耗时 平均 / P95</div></div>
+    <div class="card pad kpi-card"><div class="l">工单</div><div class="n">{{ data.kpi.tickets }}</div></div>
+    <div class="card pad kpi-card"><div class="l">成功率</div><div class="n">{{ fmtPct(data.kpi.success_rate) }}</div></div>
+    <div class="card pad kpi-card"><div class="l">研判耗时 平均 / P95</div><div class="n">{{ fmtDur(data.kpi.router_avg) }} <span class="n-sep">/</span> {{ fmtDur(data.kpi.router_p95) }}</div></div>
+    <div class="card pad kpi-card"><div class="l">worker 耗时 平均 / P95</div><div class="n">{{ fmtDur(data.kpi.worker_avg) }} <span class="n-sep">/</span> {{ fmtDur(data.kpi.worker_p95) }}</div></div>
   </div>
-  <div class="card pad mt16"><h3>每日工单</h3><div class="bars short"><div v-for="d in data.daily" :key="d.day" :style="{height: (d.tickets / max * 100) + '%'}" :title="d.day + '：' + d.tickets"></div></div>
+  <div class="card pad chart-card"><h3>每日工单</h3><div class="bars short"><div v-for="d in data.daily" :key="d.day" class="bar" :class="{zero: !d.tickets}" :style="{height: (d.tickets / max * 100) + '%'}" :title="d.day + '：' + d.tickets"><span v-if="d.tickets && data.daily.length <= 14">{{ d.tickets }}</span></div></div>
     <div class="axis"><span v-for="(d, i) in data.daily" :key="d.day">{{ data.daily.length <= 30 || i % 7 === 0 ? d.day : '' }}</span></div></div>
-  <el-tabs v-model="group" class="mt16"><el-tab-pane v-for="[k, label] in STAT_GROUPS" :key="k" :label="label" :name="k"/></el-tabs>
-  <div class="tbl" ref="box"><el-table :data="list.rows" :max-height="height" stripe empty-text="这段时间没有工单">
+  <el-tabs v-model="group" class="seg-tabs"><el-tab-pane v-for="[k, label] in STAT_GROUPS" :key="k" :label="label" :name="k"/></el-tabs>
+  <div class="tbl" ref="box"><el-table :data="list.rows" :max-height="height"><template #empty><Empty text="这段时间没有工单" icon="chart"/></template>
     <el-table-column :label="STAT_GROUPS.find((g) => g[0] === group)[2]" min-width="200"><template #default="{row}"><span :class="group === 'by_directory' ? 'mono' : ''">{{ group === 'by_worker' ? (WORKER[row.key] || row.key) : row.key }}</span></template></el-table-column>
     <el-table-column label="工单" prop="tickets" width="100"/>
     <el-table-column label="成功率" width="120"><template #default="{row}">{{ fmtPct(row.success_rate) }}</template></el-table-column>
@@ -623,7 +769,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   </el-table></div>
   <div class="footbar"><Pager :total="list.total" :page="list.pg.page" :size="list.pg.size" @change="list.turn"/></div>
   </template>
-  <div v-else class="loading">加载中…</div>
+  <Skeleton v-else/>
 </div>`,
   };
 
@@ -639,7 +785,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   const TAB_GROUP = Object.fromEntries(CONFIG_GROUPS.flatMap(([g, , tabs]) => tabs.map(([k]) => [k, g])));
   const TAB_ALIAS = { router: "agents", cli: "agents", slots: "runtime", gitee: "repos" };   // 旧书签
   const Config = {
-    components: { Pager, DurInput },
+    components: { Pager, DurInput, Icon, Empty, Skeleton },
     props: ["tab", "focus"],
     emits: ["tab"],
     setup(props, { emit }) {
@@ -943,7 +1089,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         reconcileText, reconcileNow, groupRowClass, PROMPT_FIELDS, promptKey, promptField, preview, previewTab, previewText, showPreview, defaults };
     },
     template: `
-<div v-if="form" class="config-page"><h1>配置</h1><p class="sub">当前规则版本 v{{ data.config.version }} · 保存后按各项说明生效</p>
+<div v-if="form" class="page config-page"><p class="sub">当前规则版本 v{{ data.config.version }} · 保存后按各项说明生效</p>
 <div class="cfg-layout">
 <nav class="cfg-nav" aria-label="配置分类">
   <div v-for="[group, gdesc, tabs] in CONFIG_GROUPS" :key="group" class="cfg-nav-group">
@@ -951,28 +1097,28 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     <a v-for="[k, label] in tabs" :key="k" :href="'#config/' + k" :class="{active: tabName === k}" :aria-current="tabName === k ? 'page' : null">{{ label }}</a></div>
 </nav>
 <section class="cfg-body">
-<h2 class="cfg-title"><span class="cfg-crumb">{{ TAB_GROUP[tabName] }} ›</span> {{ tabLabel }}</h2>
+<h2 class="cfg-title"><span class="cfg-crumb">{{ TAB_GROUP[tabName] }}</span>{{ tabLabel }}</h2>
 <div v-if="tabName !== 'history'" class="page-actions config-actions" role="toolbar" aria-label="配置操作">
   <el-button v-if="saveTab" size="small" type="primary" @click="saveTab">保存</el-button>
-  <el-button v-if="tabName === 'whitelist'" size="small" @click="addPerson">+ 添加</el-button>
-  <el-button v-if="tabName === 'dirs'" size="small" @click="addDir">+ 添加</el-button>
-  <el-button v-if="tabName === 'envs'" size="small" @click="addEnv">+ 添加</el-button>
+  <el-button v-if="tabName === 'whitelist'" size="small" @click="addPerson"><Icon name="plus" :size="14"/>添加</el-button>
+  <el-button v-if="tabName === 'dirs'" size="small" @click="addDir"><Icon name="plus" :size="14"/>添加</el-button>
+  <el-button v-if="tabName === 'envs'" size="small" @click="addEnv"><Icon name="plus" :size="14"/>添加</el-button>
   <el-button v-if="tabName === 'dirs'" size="small" @click="checkDirs">检测目录</el-button>
   <el-button v-if="tabName === 'agents'" size="small" @click="refreshRuntime">刷新状态</el-button>
-  <el-button v-if="tabName === 'agents'" size="small" :loading="probing" @click="probe(null)">↻ 探测本机 CLI</el-button>
+  <el-button v-if="tabName === 'agents'" size="small" :loading="probing" @click="probe(null)"><Icon name="refresh" :size="14"/>探测本机 CLI</el-button>
   <el-button v-if="tabName === 'agents'" size="small" :type="repairWaiting ? 'warning' : ''" @click="repairDrawer = true; loadRepairs()">修复记录{{ repairWaiting ? "（" + repairWaiting + " 条待确认）" : "" }}</el-button>
-  <el-button v-if="tabName === 'repos'" size="small" :loading="refreshing" @click="refreshRepos">↻ 重新拉取仓库</el-button>
+  <el-button v-if="tabName === 'repos'" size="small" :loading="refreshing" @click="refreshRepos"><Icon name="refresh" :size="14"/>重新拉取仓库</el-button>
   <el-button v-if="tabName === 'prompts'" size="small" @click="showPreview">查看拼装结果</el-button>
   <template v-if="tabName === 'groups'">
-    <el-input v-model="groupQuery" size="small" clearable placeholder="按群名搜索" class="w200" aria-label="按群名搜索"/>
-    <span class="muted fs12">{{ reconcileText }}</span>
-    <el-button size="small" :loading="reconciling" @click="reconcileNow">↻ 立即对账</el-button>
+    <el-input v-model="groupQuery" size="small" clearable placeholder="按群名搜索" class="w200" aria-label="按群名搜索" data-filter><template #prefix><Icon name="search" :size="13"/></template></el-input>
+    <span class="muted fs12 ell reconcile" :title="reconcileText">{{ reconcileText }}</span>
+    <el-button size="small" :loading="reconciling" @click="reconcileNow"><Icon name="refresh" :size="14"/>立即对账</el-button>
   </template>
 </div>
 
 <template v-if="tabName === 'whitelist'">
   <p class="desc">输入姓名后从候选中选择，飞书 ID 和 Gitee 账号自动带入。当前可查询机器人所在群的成员；同名按域账号区分。</p>
-  <div class="tbl" ref="box"><el-table :data="wl.rows" :max-height="height" empty-text="还没有人">
+  <div class="tbl" ref="box"><el-table :data="wl.rows" :max-height="height"><template #empty><Empty text="还没有人，点「添加」" icon="users"/></template>
     <el-table-column label="姓名" width="230"><template #default="{row}">
       <el-autocomplete v-model="row.name" size="small" placeholder="输入姓名查询" :fetch-suggestions="searchPeople"
         :trigger-on-focus="false" @input="personInput(row)" @select="p => selectPerson(row, p)">
@@ -988,11 +1134,11 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 
 <template v-else-if="tabName === 'dirs'">
   <p class="desc">所有 worker 都可以读这些目录；编码 worker 从中挑一个当工作目录（不在这里的仓库从 Gitee 克隆）。说明写进 worker 的提示词。保存前会逐个检测，有不通过的就不保存。</p>
-  <div class="tbl" ref="box"><el-table :data="dirs.rows" :max-height="height" empty-text="还没有目录">
+  <div class="tbl" ref="box"><el-table :data="dirs.rows" :max-height="height"><template #empty><Empty text="还没有目录，点「添加」" icon="folder"/></template>
     <el-table-column label="目录" min-width="240"><template #default="{row}"><el-input v-model="row.path" size="small" placeholder="/Users/…/目录" class="mono"/>
       <div v-if="checks[row.path]" class="note" :class="checks[row.path].ok ? 'ok-text' : 'bad-text'">{{ checkText(checks[row.path]) }}</div></template></el-table-column>
     <el-table-column label="类型" width="96"><template #default="{row}"><el-select v-model="row.kind" size="small"><el-option label="代码" value="code"/><el-option label="文档" value="doc"/></el-select></template></el-table-column>
-    <el-table-column width="96"><template #header><el-tooltip content="git 仓库的编码工单开独立 git worktree；关掉则直接在原目录改（同目录串行）" placement="top"><span>worktree ⓘ</span></el-tooltip></template>
+    <el-table-column width="96"><template #header><el-tooltip content="git 仓库的编码工单开独立 git worktree；关掉则直接在原目录改（同目录串行）" placement="top"><span class="th-tip">worktree<Icon name="info" :size="13"/></span></el-tooltip></template>
       <template #default="{row}"><el-switch v-model="row.worktree" size="small" :disabled="row.kind !== 'code'"/></template></el-table-column>
     <el-table-column label="说明（给 worker）" min-width="300"><template #default="{row}"><el-input v-model="row.description" size="small" type="textarea" :autosize="{minRows: 1, maxRows: 4}" placeholder="这里放的是什么"/></template></el-table-column>
     <el-table-column label="Gitee 仓库" width="150"><template #default="{row}"><el-input v-model="row.gitee_repo" size="small" placeholder="可空，如 team/xxx"/></template></el-table-column>
@@ -1003,7 +1149,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 
 <template v-else-if="tabName === 'envs'">
   <p class="desc">编码、问答 worker 需要看现场时可以登录这些机器，登录命令写进它的提示词；默认只读，重启、改配置、删数据先问你。页面不收密码：没有密钥的在编辑里「配置密钥」。保存后对新工单生效。</p>
-  <div class="tbl" ref="box"><el-table :data="envs.rows" :max-height="height" empty-text="还没有环境，点「+ 添加」">
+  <div class="tbl" ref="box"><el-table :data="envs.rows" :max-height="height"><template #empty><Empty text="还没有环境，点「添加」" icon="server"/></template>
     <el-table-column label="环境" min-width="220"><template #default="{row}"><b>{{ row.name }}</b><div class="muted fs12 ell" :title="row.note">{{ row.note || '没有备注' }}</div></template></el-table-column>
     <el-table-column label="登录" min-width="200"><template #default="{row}"><span class="mono">{{ envLogin(row) }}</span></template></el-table-column>
     <el-table-column label="私钥" min-width="200"><template #default="{row}"><span v-if="isUrl(row)" class="muted">网址，不用密钥</span><span v-else class="mono ell" :title="row.key">{{ row.key || '本机默认密钥' }}</span></template></el-table-column>
@@ -1088,7 +1234,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   </div>
   <h3 class="cfg-sub">本机 CLI</h3>
   <p class="desc">本机装的 CLI、登录身份，以及 worker 用的 CLI 能不能真跑完一个回合。每小时自动探测一次，上面的选择都从这里来。探测在临时目录里用临时对话跑，不留会话记录；可以给探测单独指定便宜的模型（改完点右上角保存）。</p>
-  <div class="tbl" ref="box"><el-table :data="clis" :max-height="height" empty-text="还没探测过">
+  <div class="tbl" ref="box"><el-table :data="clis" :max-height="height"><template #empty><Empty text="还没探测过" icon="cpu"/></template>
     <el-table-column label="CLI" prop="name" width="90"/><el-table-column label="用途" prop="use" width="150"/>
     <el-table-column label="路径" min-width="180"><template #default="{row}"><span class="mono">{{ row.path }}</span></template></el-table-column>
     <el-table-column label="版本" min-width="140" prop="version"/>
@@ -1099,15 +1245,15 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       <el-input v-if="agentInfo(row.name).model_supported" size="small" :model-value="(form.probe_model || {})[row.name] || ''" placeholder="CLI 默认模型" :aria-label="row.name + ' 探测模型'" @update:model-value="v => setProbeModel(row.name, v)"/>
       <span v-else-if="row.work" class="muted fs12">沿用 CLI 自身设置</span><span v-else>—</span>
     </template></el-table-column>
-    <el-table-column label="状态" width="90"><template #default="{row}"><el-tag disable-transitions size="small" :type="row.status === 'ok' ? 'success' : row.status === 'warn' ? 'warning' : 'danger'">{{ row.status === 'ok' ? '正常' : CLI_STATUS[row.status] }}</el-tag></template></el-table-column>
-    <el-table-column label="" width="130"><template #default="{row}"><el-button size="small" text @click="probe(row.name)">探测</el-button><el-button v-if="!['ok','warn'].includes(row.status) && !repairOpen(row.name)" size="small" text @click="askRepair(row.name)">诊断</el-button></template></el-table-column>
+    <el-table-column label="状态" width="90"><template #default="{row}"><el-tag disable-transitions size="small" class="st" :type="row.status === 'ok' ? 'success' : row.status === 'warn' ? 'warning' : 'danger'">{{ row.status === 'ok' ? '正常' : CLI_STATUS[row.status] }}</el-tag></template></el-table-column>
+    <el-table-column label="" width="130" fixed="right"><template #default="{row}"><el-button size="small" text @click="probe(row.name)">探测</el-button><el-button v-if="!['ok','warn'].includes(row.status) && !repairOpen(row.name)" size="small" text @click="askRepair(row.name)">诊断</el-button></template></el-table-column>
   </el-table></div>
   <el-drawer v-model="repairDrawer" direction="rtl" size="min(640px, 100%)" append-to-body title="修复记录">
-    <p class="desc">探测失败后先复测，偶发故障到此为止；固定配方能修的直接修；其余由 claude 只读诊断，给出原因和修复命令，私聊你确认（回「同意」或「拒绝」）或在这里点同意后才执行。同一故障修复失败或被拒绝后 24 小时内不再自动诊断，可以在 CLI 列表里点「诊断」手动再来一次。<el-button size="small" text @click="loadRepairs">↻ 刷新</el-button></p>
-    <div v-if="!repairs.length" class="muted">还没有修复记录</div>
+    <p class="desc">探测失败后先复测，偶发故障到此为止；固定配方能修的直接修；其余由 claude 只读诊断，给出原因和修复命令，私聊你确认（回「同意」或「拒绝」）或在这里点同意后才执行。同一故障修复失败或被拒绝后 24 小时内不再自动诊断，可以在 CLI 列表里点「诊断」手动再来一次。<el-button size="small" text @click="loadRepairs"><Icon name="refresh" :size="13"/>刷新</el-button></p>
+    <Empty v-if="!repairs.length" text="还没有修复记录" icon="done"/>
     <div v-for="row in repairs" :key="row.id" class="repair-item">
       <div class="repair-head"><b>{{ row.id }}</b><span>{{ row.name }}</span><span class="muted fs12">{{ fmtTime(row.at) }} · {{ row.how }}</span>
-        <el-tag disable-transitions size="small" :type="REPAIR_STATE[row.state][1]">{{ REPAIR_STATE[row.state][0] }}{{ row.via ? "（" + row.via + "）" : "" }}</el-tag></div>
+        <el-tag disable-transitions size="small" class="st" :type="REPAIR_STATE[row.state][1]">{{ REPAIR_STATE[row.state][0] }}{{ row.via ? "（" + row.via + "）" : "" }}</el-tag></div>
       <div><b>故障</b>　{{ row.fault }}</div>
       <div v-if="row.cause"><b>原因</b>　{{ row.cause }}</div>
       <div v-if="row.commands.length"><b>命令</b><pre class="prompt-default">{{ row.commands.join("\\n") }}</pre></div>
@@ -1143,7 +1289,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 
 <template v-else-if="tabName === 'groups'">
   <p class="desc">群列表由飞书自动同步。机器人进群只登记群信息，不自动总结或发消息。需要总结时请在群里 @ 机器人。接收方式和默认目录点一下即保存。未设置的群按「仅 @bot」处理，只有「全部」的群才把 @本人 和不 @ 的同群接续也交给 router。群说明给 router 判断要不要接，默认目录和近期群聊只给 worker。</p>
-  <div class="tbl" ref="box"><el-table :data="groupRows" :max-height="height" :row-class-name="groupRowClass" empty-text="还没有记录到群，点「立即对账」">
+  <div class="tbl" ref="box"><el-table :data="groupRows" :max-height="height" :row-class-name="groupRowClass"><template #empty><Empty text="还没有记录到群，点「立即对账」" icon="users"/></template>
     <el-table-column label="群" min-width="200"><template #default="{row}">
       <b>{{ row.name || row.chat_id }}</b> <el-tag v-if="!isDefault(row.setting)" size="small" disable-transitions>已调整</el-tag>
       <div class="muted fs12">{{ row.left_at ? '已退出 · ' + (LEFT_REASON[row.left_reason] || row.left_reason) + ' · ' + fmtTime(row.left_at)
@@ -1172,7 +1318,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       <el-input v-model="noteDrawer.note" type="textarea" :rows="5" maxlength="300" show-word-limit placeholder="如：消保项目群，问题多与消保平台有关" aria-label="群说明"/>
       <div class="row drawer-actions"><el-button type="primary" size="small" :loading="savingGroup === noteDrawer.chat" @click="saveNote">保存</el-button><el-button size="small" @click="closeNote">取消</el-button></div>
       <h3 class="drawer-sub">这个群最近的工单</h3>
-      <div v-if="!noteDrawer.row || !noteDrawer.row.recent.length" class="muted">还没有工单</div>
+      <Empty v-if="!noteDrawer.row || !noteDrawer.row.recent.length" text="还没有工单" icon="ticket"/>
       <div v-for="t in (noteDrawer.row ? noteDrawer.row.recent : [])" :key="t.short" class="queue-item"><b>#{{ t.short }} {{ t.title }}</b><span>{{ fmtTime(t.at) }}{{ t.open ? ' · 进行中' : '' }}</span></div>
     </template>
   </el-drawer>
@@ -1220,7 +1366,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 </el-form-item>
   </el-form>
   <div class="repo-filters">
-    <el-input v-model="repoQuery" size="small" clearable placeholder="搜索仓库名或说明，空格分隔多个词" class="w360" aria-label="搜索仓库"/>
+    <el-input v-model="repoQuery" size="small" clearable placeholder="搜索仓库名或说明，空格分隔多个词" class="w360" aria-label="搜索仓库" data-filter><template #prefix><Icon name="search" :size="13"/></template></el-input>
     <el-select v-model="repoNs" size="small" clearable filterable placeholder="全部分类" class="w200" aria-label="按分类筛选">
       <el-option v-for="n in repoNamespaces" :key="n.name" :label="n.name + '（' + n.count + '）'" :value="n.name"/>
     </el-select>
@@ -1229,7 +1375,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     </el-select>
     <span class="muted fs12">{{ repoRows.length }} 个</span>
   </div>
-  <div class="tbl" ref="box"><el-table :data="repoPage.rows" :max-height="height" stripe empty-text="没有符合条件的仓库">
+  <div class="tbl" ref="box"><el-table :data="repoPage.rows" :max-height="height"><template #empty><Empty text="没有符合条件的仓库" icon="folder"/></template>
     <el-table-column label="仓库" min-width="200"><template #default="{row}"><a v-if="row.http" :href="row.http.replace(/\.git$/, '')" target="_blank" rel="noopener" class="mono">{{ row.name }}</a><span v-else class="mono">{{ row.name }}</span></template></el-table-column>
     <el-table-column label="分类" width="150"><template #default="{row}"><a class="mono" @click="repoNs = row.category">{{ row.category }}</a></template></el-table-column>
     <el-table-column label="所在组" min-width="180"><template #default="{row}"><div class="mono ell" :title="row.namespace"><bdi>{{ row.namespace }}</bdi></div></template></el-table-column>
@@ -1242,7 +1388,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 
 <template v-else-if="tabName === 'history'">
   <p class="desc">每次保存都会留一个版本，可以回滚到任一版本（回滚本身也生成新版本）。</p>
-  <div class="tbl" ref="box"><el-table :data="hist.rows" :max-height="height" stripe empty-text="还没有版本">
+  <div class="tbl" ref="box"><el-table :data="hist.rows" :max-height="height"><template #empty><Empty text="还没有版本" icon="history"/></template>
     <el-table-column label="版本" width="80"><template #default="{row}">v{{ row.version }}</template></el-table-column>
     <el-table-column label="时间" width="140"><template #default="{row}">{{ fmtTime(row.at) }}</template></el-table-column>
     <el-table-column label="说明" prop="note" min-width="200" show-overflow-tooltip/>
@@ -1252,7 +1398,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 </template>
 </section></div>
 </div>
-<div v-else class="loading">加载中…</div>`,
+<Skeleton v-else kind="form"/>`,
   };
 
   // 演练场与真实工单共用 router / worker；只有手动分享才发往飞书。
@@ -1266,7 +1412,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
   const PG_MAX_FILES = 6, PG_MAX_BYTES = 10 * 1024 * 1024;
   function loadPgPanel() { try { return localStorage.getItem("pb-playground-panel") !== "0"; } catch (e) { return true; } }
   const Playground = {
-    components: { ChooseRepo, AnswerBox, Cmd },
+    components: { ChooseRepo, AnswerBox, Cmd, Icon, Empty },
     setup() {
       const session = ref(loadPracticeSession()), sessions = ref([]), data = ref(null);
       const text = ref(""), files = ref([]), sending = ref(false), groups = ref([]), newGroup = ref(""), dragging = ref(false);
@@ -1397,14 +1543,14 @@ if (typeof window !== "undefined" && window.Vue) (function () {
     template: `
 <div class="pg" :class="{'no-panel': !panel}">
   <aside class="pg-list">
-    <div class="pg-list-head"><h1>演练场</h1><el-button size="small" type="primary" :disabled="sending" @click="open('')">＋ 新建对话</el-button></div>
+    <div class="pg-list-head"><b>对话</b><el-button size="small" type="primary" :disabled="sending" @click="open('')"><Icon name="plus" :size="14"/>新建对话</el-button></div>
     <p class="sub">在网页上模拟某个群里的对话，走真实的 router 和 worker，不会自动发到群里。</p>
     <div class="pg-sessions">
-      <div v-if="!sessions.length" class="muted fs12">还没有对话</div>
+      <Empty v-if="!sessions.length" text="还没有对话" icon="chat"/>
       <div v-for="s in sessions" :key="s.id" class="pg-item" :class="{on: s.id === session}" @click="open(s.id)">
         <div class="t ell">{{ s.title }}</div>
         <div class="m ell">{{ s.chat_name || '未选群' }} · {{ s.count }} 条 · {{ ago(s.last_at) }}</div>
-        <span class="ops"><button title="重命名" @click.stop="rename(s)">✎</button><button title="删除" @click.stop="remove(s)">✕</button></span>
+        <span class="ops"><button title="重命名" aria-label="重命名" @click.stop="rename(s)"><Icon name="pencil" :size="12"/></button><button title="删除" aria-label="删除" @click.stop="remove(s)"><Icon name="x" :size="12"/></button></span>
       </div>
     </div>
   </aside>
@@ -1413,7 +1559,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       <template v-if="session && data"><div class="ell"><b>{{ data.title }}</b><span class="muted"> · 模拟群：{{ data.chat_name || '未选群' }}</span></div></template>
       <template v-else><span>模拟哪个群</span><el-select v-model="newGroup" filterable size="small" placeholder="先选择一个群" class="pg-group"><el-option v-for="g in groups" :key="g.id" :label="g.name" :value="g.id"/></el-select>
         <span class="muted fs12">用这个群的设置和近期群聊上下文</span></template>
-      <el-button size="small" text class="pg-panel-btn" @click="togglePanel">{{ panel ? '收起幕后 ›' : '‹ 幕后' }}</el-button>
+      <el-button size="small" text class="pg-panel-btn" :class="{on: panel}" @click="togglePanel" :aria-pressed="panel"><Icon name="panel" :size="15"/>幕后</el-button>
     </header>
     <div class="pg-feed" ref="box" aria-live="polite">
       <div v-if="!messages.length" class="pg-empty"><img src="/static/logo.png" alt="" width="56" height="56"><h2>从一个问题开始</h2>
@@ -1429,7 +1575,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
               <div v-if="m.text && !(m.files.length && m.text === '（见附件）')" class="pg-text">{{ m.text }}</div>
               <div v-if="m.files.length" class="pg-files">
                 <template v-for="f in m.files" :key="f.name"><a v-if="f.image" :href="fileUrl(m, f)" target="_blank" class="img" @click.stop><img :src="fileUrl(m, f)" :alt="f.name" loading="lazy"></a>
-                  <a v-else :href="fileUrl(m, f)" target="_blank" class="file" @click.stop>📎 {{ f.name }}</a></template></div>
+                  <a v-else :href="fileUrl(m, f)" target="_blank" class="file" @click.stop><Icon name="clip" :size="13"/>{{ f.name }}</a></template></div>
             </template>
             <template v-else>
               <div v-if="m.ack" class="pg-ack">{{ m.ack }}</div>
@@ -1445,31 +1591,33 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         </div>
       </div>
       <div v-for="p in (data && data.pending) || []" :key="p.todo_id || (p.ticket && p.ticket.id) + p.kind" class="pg-pending todo card">
-        <div class="top"><el-tag disable-transitions size="small" type="primary">{{ PG_PENDING[p.kind] || p.kind }}</el-tag>
+        <div class="top"><el-tag disable-transitions size="small" class="st" type="primary">{{ PG_PENDING[p.kind] || p.kind }}</el-tag>
           <b v-if="p.ticket">#{{ p.ticket.short }} {{ p.ticket.title }}</b><b v-else>#{{ p.short }} {{ p.title }}</b></div>
         <div class="q" v-if="p.kind === 'owner_todo'">{{ p.text }}</div>
-        <div class="q" v-else-if="p.ticket && p.ticket.question">{{ p.ticket.question }}</div>
-        <div class="q" v-else-if="p.ticket && p.ticket.summary">{{ p.ticket.summary }}</div>
+        <div class="q" v-else-if="p.ticket && p.ticket.question">{{ p.ticket.question }}
+          <div class="muted" v-if="p.kind === 'answer' && p.ticket.recommend">推荐：{{ p.ticket.recommend }}</div></div>
+        <div class="q" v-else-if="p.ticket && p.ticket.summary">{{ p.ticket.summary }}
+          <div class="muted" v-if="p.kind === 'blocked' && p.ticket.recommend">推荐：{{ p.ticket.recommend }}</div></div>
         <ChooseRepo v-if="p.kind === 'choose_repo'" :p="p" @done="load" class="stack"/>
         <AnswerBox v-if="p.kind === 'answer'" :p="p" @done="load" class="stack"/>
         <div class="row" v-if="p.kind === 'owner_todo'">
           <el-button type="primary" size="small" @click="run('owner-todo-done', {todo_id: p.todo_id, choice: 0}, '已按「' + p.options[0] + '」处理')">{{ p.options[0] }}</el-button>
           <el-button size="small" @click="run('owner-todo-done', {todo_id: p.todo_id, choice: 1}, '已按「' + p.options[1] + '」处理')">{{ p.options[1] }}</el-button></div>
         <div class="row" v-if="p.kind === 'blocked' || p.kind === 'failed' || p.kind === 'delivery' || p.kind === 'stalled'">
-          <el-button type="primary" size="small" @click="run('retry', {ticket_id: p.ticket.id}, '已安排重试')">↻ 重试</el-button></div>
+          <el-button type="primary" size="small" @click="run('retry', {ticket_id: p.ticket.id}, '已安排重试')"><Icon name="refresh" :size="14"/>重试</el-button></div>
       </div>
     </div>
     <div v-if="share.status" class="pg-status" role="status">{{ share.status }}</div>
     <div v-if="error" class="pg-status bad">{{ error }} <button @click="load()">重试</button></div>
     <footer class="pg-compose">
       <div v-if="files.length" class="pg-attach">
-        <span v-for="(f, i) in files" :key="i" class="pg-chip" :class="{img: f.image}"><img v-if="f.url" :src="f.url" alt=""><span v-else>📎</span>
-          <span class="n ell">{{ f.name }}</span><button title="去掉" @click="files.splice(i, 1)">✕</button></span></div>
+        <span v-for="(f, i) in files" :key="i" class="pg-chip" :class="{img: f.image}"><img v-if="f.url" :src="f.url" alt=""><Icon v-else name="clip" :size="14"/>
+          <span class="n ell">{{ f.name }}</span><button title="去掉" aria-label="去掉这个附件" @click="files.splice(i, 1)"><Icon name="x" :size="12"/></button></span></div>
       <el-input v-model="text" type="textarea" :autosize="{minRows: 2, maxRows: 8}" maxlength="12000" :disabled="!session && !newGroup"
         :placeholder="!session && !newGroup ? '先在上面选一个要模拟的群' : '输入消息，Ctrl / ⌘ + Enter 发送；可以粘贴截图或把文件拖进来'"
         @keydown.ctrl.enter.prevent="send" @keydown.meta.enter.prevent="send" @paste="paste"/>
       <div class="pg-compose-row"><input ref="picker" type="file" multiple hidden @change="choose">
-        <el-button size="small" :disabled="!session && !newGroup" @click="picker.click()">📎 图片或文件</el-button>
+        <el-button size="small" :disabled="!session && !newGroup" @click="picker.click()"><Icon name="clip" :size="14"/>图片或文件</el-button>
         <span class="muted fs12">最多 6 个，每个不超过 10 MB</span>
         <el-button type="primary" :loading="sending" :disabled="!canSend" @click="send">发送</el-button></div>
     </footer>
@@ -1507,10 +1655,118 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 
   // ---- 外壳与路由 ----
 
-  const PAGES = [["home", "◐ 待处理"], ["playground", "✳ 演练场"], ["tickets", "▤ 工单"], ["conversations", "☰ 对话摘要"],
-    ["stats", "▥ 统计"], ["config", "⚙ 配置"]];
+  // [路由, 名称, 图标, g 之后的跳转键]
+  const PAGES = [["home", "待处理", "inbox", "h"], ["playground", "演练场", "flask", "p"], ["tickets", "工单", "ticket", "t"],
+    ["conversations", "对话摘要", "chat", "c"], ["stats", "统计", "chart", "s"], ["config", "配置", "sliders", "o"]];
+  const PAGE_ALIAS = { home: "home inbox todo", playground: "playground chat", tickets: "tickets", conversations: "conversations summary",
+    stats: "stats", config: "config settings" };
+  const TAB_ICON = { whitelist: "users", groups: "chat", messages: "text", agents: "cpu", prompts: "pencil", runtime: "pulse",
+    dirs: "folder", repos: "folder", envs: "server", history: "history" };
+  const SHORTCUTS = [
+    ["全局", [[["mod", "K"], "打开命令面板：搜索页面、配置、动作和工单"], [["mod", "B"], "折叠或展开侧栏"], [["?"], "查看这份快捷键"],
+      [["/"], "聚焦当前页的搜索框（没有就打开命令面板）"], [["Esc"], "关闭面板、抽屉和对话框"]]],
+    ["跳转（先按 G，再按字母）", PAGES.map(([, label, , key]) => [["G", key.toUpperCase()], label])],
+    ["输入", [[["mod", "Enter"], "发送回答 / 演练场消息"]]],
+  ];
+
+  // ---- 命令面板：搜索跳转各页面与配置子页、常用动作、最近工单。上下键选择，回车执行，Esc 关闭 ----
+  const Palette = {
+    components: { Icon },
+    props: ["open", "commands", "mod"],
+    emits: ["close", "ticket"],
+    setup(props, { emit }) {
+      const q = ref(""), at = ref(0), input = ref(null), list = ref(null), tickets = ref([]);
+      let seq = 0, timer, back = null;
+      // 工单：打开时取最近几张，输入后按标题 / 工单号搜（都是工单页已有的查询）
+      async function loadTickets(search) {
+        const mine = ++seq;
+        try {
+          const d = await api("tickets", { search, page: 1, size: search ? 6 : 5 });
+          if (mine === seq) tickets.value = d.rows || [];
+        } catch (e) { if (mine === seq) tickets.value = []; }
+      }
+      const groups = computed(() => {
+        const text = q.value.trim(), out = [];
+        const byGroup = new Map();
+        for (const c of props.commands || []) {
+          const score = text ? Math.max(fuzzy(c.label, text), fuzzy(c.kw || "", text) - 1) : 0;
+          if (score < 0) continue;
+          if (!byGroup.has(c.group)) byGroup.set(c.group, []);
+          byGroup.get(c.group).push({ ...c, score });
+        }
+        for (const [name, items] of byGroup) {
+          if (text) items.sort((x, y) => y.score - x.score);
+          out.push({ name, items, best: Math.max(...items.map((i) => i.score)) });
+        }
+        if (text) out.sort((x, y) => y.best - x.best);
+        if (tickets.value.length) out.push({ name: text ? "工单" : "最近工单", items: tickets.value.map((t) => ({ id: "ticket/" + t.id, icon: "ticket",
+          label: "#" + t.short + " " + t.title, hint: t.stage === "ended" ? "已结束" : t.stage_label, ticket: t.short })) });
+        let n = 0;
+        for (const g of out) for (const it of g.items) it.n = n++;
+        return out;
+      });
+      const flat = computed(() => groups.value.flatMap((g) => g.items));
+      watch(q, (v) => {
+        at.value = 0; seq++; tickets.value = [];   // 换了关键词：上一次搜到的工单先撤掉，免得对不上
+        clearTimeout(timer); timer = setTimeout(() => loadTickets(v.trim()), v.trim() ? 220 : 0);
+      });
+      watch(() => props.open, async (on) => {
+        clearTimeout(timer);
+        if (!on) { seq++; if (back && back.focus) back.focus(); back = null; return; }
+        back = document.activeElement;
+        q.value = ""; at.value = 0; loadTickets("");
+        await nextTick();
+        if (input.value) input.value.focus();
+      });
+      onUnmounted(() => { clearTimeout(timer); seq++; });
+      function run(it) {
+        emit("close");
+        if (it.ticket) emit("ticket", it.ticket); else if (it.run) it.run();
+      }
+      function move(step) {
+        const n = flat.value.length;
+        if (!n) return;
+        at.value = (at.value + step + n) % n;
+        nextTick(() => { const el = list.value && list.value.querySelector(".pal-item.on"); if (el) el.scrollIntoView({ block: "nearest" }); });
+      }
+      function key(e) {
+        if (e.isComposing || e.keyCode === 229) return;   // 输入法选字时的回车、方向键不算（Safari 上屏那一下只有 keyCode 229）
+        if (e.key === "ArrowDown") { e.preventDefault(); move(1); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); move(-1); }
+        else if (e.key === "Enter") { e.preventDefault(); const it = flat.value[at.value]; if (it) run(it); }
+        else if (e.key === "Escape") { e.preventDefault(); emit("close"); }
+        else if (e.key === "Tab") e.preventDefault();   // 焦点留在面板里
+      }
+      // 点面板里的分组标题、空白处不让输入框失焦，否则键盘操作全部落空
+      const keep = (e) => { if (e.target !== input.value) e.preventDefault(); };
+      return { q, at, input, list, groups, flat, run, key, keep };
+    },
+    template: `
+<transition name="pal">
+<div v-if="open" class="pal-mask" @mousedown.self="$emit('close')" @keydown="key">
+  <div class="pal" role="dialog" aria-modal="true" aria-label="命令面板" @mousedown="keep">
+    <div class="pal-input"><Icon name="search" :size="18"/>
+      <input ref="input" v-model="q" type="text" placeholder="搜索页面、配置、动作，或输入工单号…" aria-label="搜索" role="combobox" aria-expanded="true"
+        aria-controls="pal-list" :aria-activedescendant="flat.length ? 'pal-' + at : null" autocomplete="off" spellcheck="false">
+      <kbd>Esc</kbd></div>
+    <div class="pal-list" id="pal-list" ref="list" role="listbox" aria-label="结果">
+      <template v-for="g in groups" :key="g.name">
+        <div class="pal-group">{{ g.name }}</div>
+        <button v-for="it in g.items" :key="it.id" :id="'pal-' + it.n" type="button" class="pal-item" :class="{on: it.n === at}" role="option"
+          :aria-selected="it.n === at" tabindex="-1" @mousemove="at = it.n" @click="run(it)">
+          <Icon :name="it.icon" :size="16"/><span class="pal-label">{{ it.label }}</span><span v-if="it.hint" class="pal-hint">{{ it.hint }}</span>
+          <span v-if="it.keys" class="pal-keys"><kbd v-for="k in it.keys" :key="k">{{ k === 'mod' ? mod : k }}</kbd></span></button>
+      </template>
+      <div v-if="!flat.length" class="pal-empty">没有匹配的结果</div>
+    </div>
+    <div class="pal-foot"><span><kbd>↑</kbd><kbd>↓</kbd>选择</span><span><kbd>↵</kbd>执行</span><span><kbd>Esc</kbd>关闭</span></div>
+  </div>
+</div>
+</transition>`,
+  };
+
   const App = {
-    components: { Home, Playground, Tickets, Conversations, Stats, Config },
+    components: { Home, Playground, Tickets, Conversations, Stats, Config, Palette, Icon },
     setup() {
       // 兼容旧的消息队列书签，统一落到首页。
       const readRoute = () => {
@@ -1520,7 +1776,16 @@ if (typeof window !== "undefined" && window.Vue) (function () {
         return "home";
       };
       const route = ref(readRoute());
-      const onHashChange = () => { route.value = readRoute(); };
+      // 切页用 View Transitions 过渡（浏览器不支持或要求减少动态效果时直接切）。
+      // 过渡回调是异步执行的：比较和赋值都认「目标路由」，连续前进后退时页面才不会落在中间某一页
+      let target = route.value;
+      const onHashChange = () => {
+        const next = readRoute();
+        if (next === target) return;
+        target = next;
+        if (document.startViewTransition && !reduceMotion()) document.startViewTransition(() => { route.value = target; return nextTick(); });
+        else route.value = next;
+      };
       window.addEventListener("hashchange", onHashChange);
       const page = computed(() => route.value.split("/")[0]);
       const tab = computed(() => route.value.split("/")[1]);
@@ -1547,35 +1812,153 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       // 「刷新」按钮只在手动点的时候转圈：后台每 10 秒的轮询也让它转，按钮会跟着一闪一闪地变宽
       const refreshing = ref(false);
       const refresh = async () => { refreshing.value = true; try { await loadHome(); } finally { refreshing.value = false; } };
+
+      // ---- 顶栏：面包屑、全局状态 ----
+      const crumbs = computed(() => {
+        const found = PAGES.find(([k]) => k === page.value);
+        const out = [found ? found[1] : "待处理"];
+        if (page.value === "config") {
+          const t = TAB_ALIAS[tab.value] || tab.value, hit = CONFIG_TABS.find((x) => x[0] === t) || CONFIG_TABS[0];
+          out.push(TAB_GROUP[hit[0]], hit[1]);
+        }
+        return out;
+      });
+      const pageIcon = computed(() => (PAGES.find(([k]) => k === page.value) || PAGES[0])[2]);
+      const health = computed(() => {
+        const h = home.value && home.value.health;
+        if (!h) return null;
+        return h.state === "ok" ? { cls: "ok", text: "运行正常" } : h.state === "paused" ? { cls: "warn", text: "已暂停处理" }
+          : { cls: "bad", text: h.reasons.length > 1 ? h.reasons.length + " 项异常" : h.reasons[0] || "运行异常", reasons: h.reasons };
+      });
+      const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || "");
+      const mod = mac ? "⌘" : "Ctrl";
+      const keyText = (k) => (k === "mod" ? mod : k);
+
+      // ---- 侧栏折叠、主题 ----
+      const collapsed = ref(loadSide());
+      const toggleSide = () => { collapsed.value = !collapsed.value; saveSide(collapsed.value); };
+      const themeIcon = computed(() => THEMES.find(([k]) => k === theme.value)[2]);
+      const themeLabel = computed(() => THEMES.find(([k]) => k === theme.value)[1]);
+      const cycleTheme = () => { const i = THEMES.findIndex(([k]) => k === theme.value); setTheme(THEMES[(i + 1) % THEMES.length][0]); };
+
+      // ---- 命令面板与快捷键 ----
+      const palette = ref(false), help = ref(false);
+      const commands = computed(() => {
+        const paused = !!(home.value && home.value.queue && home.value.queue.paused);
+        return [
+          ...PAGES.map(([k, label, icon, key]) => ({ id: "go/" + k, group: "页面", label, icon, kw: PAGE_ALIAS[k], keys: ["G", key.toUpperCase()], run: () => go(k) })),
+          ...CONFIG_GROUPS.flatMap(([group, , tabs]) => tabs.map(([k, label]) => ({ id: "cfg/" + k, group: "配置", label: label, hint: "配置 · " + group,
+            icon: TAB_ICON[k] || "sliders", kw: "配置 " + group + " " + k + " config", run: () => go("config/" + k) }))),
+          { id: "do/refresh", group: "动作", label: "刷新首页数据", icon: "refresh", kw: "refresh reload 刷新", run: refresh },
+          { id: "do/pause", group: "动作", label: paused ? "恢复处理" : "暂停处理…", hint: paused ? "当前已暂停" : "需要确认", icon: paused ? "play" : "pause",
+            kw: "pause resume 暂停 恢复", run: async () => { try { if (await setPaused(!paused)) loadHome(); } catch (e) { /* act 已提示 */ } } },
+          ...THEMES.map(([k, label, icon]) => ({ id: "theme/" + k, group: "动作", label: "主题：" + label, hint: theme.value === k ? "当前" : "", icon,
+            kw: "theme 主题 外观 " + k, run: () => setTheme(k) })),
+          { id: "do/side", group: "动作", label: collapsed.value ? "展开侧栏" : "折叠侧栏", icon: "sidebar", kw: "sidebar 侧栏 导航", keys: ["mod", "B"], run: toggleSide },
+          { id: "do/csv", group: "动作", label: "导出统计 CSV（近 30 天）", icon: "download", kw: "export csv 导出 下载", run: exportCsv },
+          { id: "do/help", group: "动作", label: "键盘快捷键", icon: "keyboard", kw: "shortcuts help 帮助 快捷键", keys: ["?"], run: () => { help.value = true; } },
+        ];
+      });
+      const openTicket = (short) => { ticketJump.value = short; go("tickets"); };
+      // 与统计页的「导出 CSV」同一个文件名；用带 download 的链接，免得浏览器把 CSV 在当前页打开
+      function exportCsv() {
+        const a = document.createElement("a");
+        a.href = "/api/stats.csv?days=30"; a.download = "person-bot-stats.csv";
+        document.body.appendChild(a); a.click(); a.remove();
+      }
+      let gTimer = 0, gArmed = false;
+      const typing = (el) => !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
+      const overlayOpen = () => !!document.querySelector(".el-overlay:not([style*='display: none']), .el-message-box");
+      function focusFilter() {
+        const hit = document.querySelector(".main [data-filter]");
+        const el = hit && (hit.matches("input") ? hit : hit.querySelector("input"));
+        if (el) { el.focus(); el.select(); } else palette.value = true;
+      }
+      function onKey(e) {
+        const cmd = e.metaKey || e.ctrlKey, k = (e.key || "").toLowerCase();
+        // mac 上只认 ⌘：Ctrl+K / Ctrl+B 是文本框里的「删到行尾」「左移一格」，不能抢
+        const hot = (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.altKey && !e.shiftKey;
+        if (hot && k === "k") {
+          e.preventDefault();
+          // 确认框、抽屉、对话框开着时不打开面板：它们会把焦点抢回去，面板里的回车就落到「确定」上了
+          if (palette.value) palette.value = false; else if (!overlayOpen()) palette.value = true;
+          return;
+        }
+        // 面板开着但焦点跑到了面板外：至少 Esc 还能关
+        if (palette.value && e.key === "Escape" && !(e.target.closest && e.target.closest(".pal-mask"))) { palette.value = false; return; }
+        if (hot && k === "b" && !typing(e.target)) { e.preventDefault(); toggleSide(); return; }
+        // 单键快捷键：正在输入、命令面板或任何抽屉 / 对话框开着时不触发
+        if (cmd || e.altKey || palette.value || typing(e.target) || overlayOpen()) { gArmed = false; return; }
+        if (gArmed) {
+          gArmed = false; clearTimeout(gTimer);
+          const hit = PAGES.find(([, , , key]) => key === k);
+          if (hit) { e.preventDefault(); go(hit[0]); }
+          return;
+        }
+        if (e.key === "g") { gArmed = true; clearTimeout(gTimer); gTimer = setTimeout(() => { gArmed = false; }, 1200); }
+        else if (e.key === "?") { e.preventDefault(); help.value = true; }
+        else if (e.key === "/") { e.preventDefault(); focusFilter(); }
+      }
+
       // 首页与队列一起刷新；离开首页停止轮询，写操作后同步刷新两部分。
       let timer;
       onMounted(() => {
         loadHome();
         timer = setInterval(() => { if (!loading.value && page.value === "home") loadHome(); }, 10000);
+        document.addEventListener("keydown", onKey);
       });
-      onUnmounted(() => { clearInterval(timer); window.removeEventListener("hashchange", onHashChange); seq++; });
+      onUnmounted(() => {
+        clearInterval(timer); clearTimeout(gTimer); seq++;
+        window.removeEventListener("hashchange", onHashChange); document.removeEventListener("keydown", onKey);
+      });
       watch(page, () => loadHome());
-      return { PAGES, page, tab, sub, go, home, loadHome, refresh, refreshing, loading, loadError, updatedAt, THEMES, theme, setTheme };
+      return { PAGES, SHORTCUTS, page, tab, sub, go, home, loadHome, refresh, refreshing, loading, loadError, updatedAt, THEMES, theme, setTheme, fmtTime,
+        crumbs, pageIcon, health, mod, keyText, collapsed, toggleSide, themeIcon, themeLabel, cycleTheme, palette, help, commands, openTicket };
     },
     template: `
-<div class="shell">
-  <aside class="side">
-    <div class="brand"><img class="logo" src="/static/logo.png" alt="" width="32" height="32">person-bot</div>
-    <button v-for="[k, label] in PAGES" :key="k" class="nav" :class="{on: page === k}" @click="go(k)">{{ label }}
-      <span v-if="k === 'home' && home && home.pending.length" class="badge">{{ home.pending.length }}</span></button>
-    <div class="themeseg"><button v-for="[k, label] in THEMES" :key="k" :class="{on: theme === k}" @click="setTheme(k)">{{ label }}</button></div>
-    <div class="foot" v-if="home">{{ home.health.state === 'ok' ? '● 运行正常' : home.health.state === 'paused' ? '⏸ 已暂停处理' : '● ' + home.health.reasons[0] }}<br>
-      规则版本 v{{ home.policy_version }} · worker {{ home.slots.auto.used }}/{{ home.slots.auto.limit }}</div>
+<div class="shell" :class="{collapsed}">
+  <aside class="side" aria-label="主导航">
+    <div class="brand"><img class="logo" src="/static/logo.png" alt="" width="28" height="28"><span class="brand-name">person-bot</span>
+      <button class="iconbtn side-toggle" :title="(collapsed ? '展开侧栏' : '折叠侧栏') + '（' + mod + 'B）'" :aria-label="collapsed ? '展开侧栏' : '折叠侧栏'" :aria-expanded="!collapsed" @click="toggleSide"><Icon name="sidebar" :size="17"/></button></div>
+    <nav class="navs">
+      <button v-for="[k, label, icon, key] in PAGES" :key="k" class="nav" :class="{on: page === k}" :title="label + '（G ' + key.toUpperCase() + '）'" :aria-current="page === k ? 'page' : null" @click="go(k)">
+        <Icon :name="icon" :size="18"/><span class="nav-label">{{ label }}</span>
+        <span v-if="k === 'home' && home && home.pending.length" class="badge">{{ home.pending.length }}</span></button>
+    </nav>
+    <div class="side-bottom">
+      <div class="themeseg" role="group" aria-label="主题"><button v-for="[k, label, icon] in THEMES" :key="k" :class="{on: theme === k}" :title="label" :aria-pressed="theme === k" @click="setTheme(k)"><Icon :name="icon" :size="14"/><span>{{ label }}</span></button></div>
+      <div class="foot"><template v-if="home"><span class="dot" :class="health.cls"></span><span class="foot-text" :title="health.reasons ? health.reasons.join(' · ') : null">{{ health.text }} · 规则 v{{ home.policy_version }} · worker {{ home.slots.auto.used }}/{{ home.slots.auto.limit }}</span></template></div>
+    </div>
   </aside>
-  <main class="main" :class="{'home-main': page === 'home', 'config-main': page === 'config', 'pg-main': page === 'playground'}">
-    <div v-if="loadError" class="refresh-error" role="alert"><span>{{ loadError }}</span><el-button size="small" :loading="loading" @click="loadHome">重试</el-button></div>
-    <Home v-if="page === 'home'" :data="home" :loading="refreshing || (loading && !home)" :updated-at="updatedAt" @refresh="refresh" @go="go"/>
-    <Playground v-else-if="page === 'playground'"/>
-    <Tickets v-else-if="page === 'tickets'"/>
-    <Conversations v-else-if="page === 'conversations'"/>
-    <Stats v-else-if="page === 'stats'"/>
-    <Config v-else-if="page === 'config'" :tab="tab" :focus="sub" @tab="(t) => go('config/' + t)"/>
-  </main>
+  <div class="stage">
+    <header class="topbar">
+      <button class="iconbtn side-open" :title="'展开侧栏（' + mod + 'B）'" aria-label="展开侧栏" @click="toggleSide"><Icon name="sidebar" :size="17"/></button>
+      <h1 class="crumbs"><Icon :name="pageIcon" :size="16" class="crumb-ic"/><template v-for="(c, i) in crumbs" :key="i"><Icon v-if="i" name="chevron" :size="13" class="crumb-sep"/><span :class="{last: i === crumbs.length - 1}">{{ c }}</span></template></h1>
+      <span class="top-gap"></span>
+      <span v-if="page === 'home' && updatedAt" class="live" :class="{busy: loading}" title="每 10 秒自动刷新"><i></i>{{ fmtTime(updatedAt) }} 更新</span>
+      <button v-if="health && health.reasons" class="pill bad" :title="health.reasons.join(' · ') + '（点开在首页看全）'" @click="go('home')"><i></i><span class="ell">{{ health.text }}</span></button>
+      <span v-else-if="health" class="pill" :class="health.cls"><i></i><span class="ell">{{ health.text }}</span></span>
+      <button class="searchbtn" aria-haspopup="dialog" :aria-label="'搜索或跳转（' + mod + 'K）'" @click="palette = true"><Icon name="search" :size="15"/><span>搜索或跳转</span><kbd>{{ mod }}K</kbd></button>
+      <button class="iconbtn top-theme" :title="'主题：' + themeLabel + '（点一下切换）'" :aria-label="'主题：' + themeLabel" @click="cycleTheme"><Icon :name="themeIcon" :size="17"/></button>
+      <button class="iconbtn top-help" title="键盘快捷键（?）" aria-label="键盘快捷键" @click="help = true"><Icon name="keyboard" :size="17"/></button>
+    </header>
+    <main class="main" :class="{'home-main': page === 'home', 'config-main': page === 'config', 'pg-main': page === 'playground'}">
+      <div v-if="loadError" class="refresh-error" role="alert"><span>{{ loadError }}</span><el-button size="small" :loading="loading" @click="loadHome">重试</el-button></div>
+      <div v-if="page === 'home' && health && health.reasons" class="health-note" role="status"><Icon name="info" :size="15"/><span>{{ health.reasons.join(' · ') }}</span></div>
+      <Home v-if="page === 'home'" :data="home" :loading="refreshing || (loading && !home)" :updated-at="updatedAt" @refresh="refresh" @go="go"/>
+      <Playground v-else-if="page === 'playground'"/>
+      <Tickets v-else-if="page === 'tickets'"/>
+      <Conversations v-else-if="page === 'conversations'"/>
+      <Stats v-else-if="page === 'stats'"/>
+      <Config v-else-if="page === 'config'" :tab="tab" :focus="sub" @tab="(t) => go('config/' + t)"/>
+    </main>
+  </div>
+  <Palette :open="palette" :commands="commands" :mod="mod" @close="palette = false" @ticket="openTicket"/>
+  <el-dialog v-model="help" title="键盘快捷键" width="min(520px, 92vw)" append-to-body class="keys-dialog">
+    <section v-for="[group, rows] in SHORTCUTS" :key="group" class="keys-group"><h4>{{ group }}</h4>
+      <div v-for="([keys, text], i) in rows" :key="i" class="keys-row"><span>{{ text }}</span><span class="keys"><kbd v-for="k in keys" :key="k">{{ keyText(k) }}</kbd></span></div>
+    </section>
+  </el-dialog>
 </div>`,
   };
 

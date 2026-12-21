@@ -70,7 +70,7 @@ class RouterCommands:
         return Trigger.from_json(row)
 
     def cmd_reply(self, body: dict, now: float) -> tuple[int, dict]:
-        purpose = body["purpose"]
+        purpose, limit = body["purpose"], None
         with self.store.tx() as tx:
             t = self.tickets.load(tx, body["ticket_id"]) if body.get("ticket_id") else None
             if purpose == "ack":
@@ -89,6 +89,8 @@ class RouterCommands:
                 if purpose == "result":
                     if last is None or last.state not in REPLYABLE:
                         return 400, {"error": "工单还没有 ready / blocked / failed 的报告，不能发结果"}
+                    if last.state == ReportState.blocked and self.tickets.asks_owner(tx, t):
+                        return 400, {"error": "群工单的受阻详情已由程序私聊林晓，群里只留状态，不要再发"}
                     k, text, reply_to, channel = key("result", t.id, str(len(t.reports))), body["text"], \
                         source.source_ref, t.channels[0]
                     if self._card(t, source) and self.cards.get(tx, source.id) is not None:
@@ -103,8 +105,13 @@ class RouterCommands:
                         return 400, {"error": "human_action 必须原样复制工单当前的问题"}
                     if t.attention.trigger_id and not t.owns(t.attention.trigger_id):
                         return 403, {"error": "提问对象不属于本工单"}
+                    if self.tickets.asks_owner(tx, t):
+                        return 400, {"error": "群工单的问题已由程序私聊林晓，不在群里问，不用转发"}
                     asker = self._trigger(tx, t.attention.trigger_id) if t.attention.trigger_id else source
                     k, text = key("attention", t.attention.id), t.attention.question  # 只发原问题，不接受改写
+                    if t.attention.recommend:
+                        text += f"\n推荐：{t.attention.recommend}"
+                    limit = len(text)  # 长度已在 pb report 时校验，不再按回复字数上限退回
                     reply_to, channel = asker.source_ref, asker.threads[0]
                     if self._card(t, asker):  # 问题照旧发文本（要提醒人）；卡片显示「等待回复」
                         self.cards.waiting(tx, t.id, text, now)
@@ -126,7 +133,7 @@ class RouterCommands:
                     return 400, {"error": f"未知 purpose：{purpose}"}
             worker = t.worker.value if t else None
             queued = self.outbox.queue(tx, key=k, ticket_id=t.id if t else None, worker=worker, channel=channel,
-                                       purpose=purpose, text=text, reply_to=reply_to, now=now)
+                                       purpose=purpose, text=text, reply_to=reply_to, now=now, limit=limit)
         return 200, {"queued": queued}
 
     def cmd_read(self, body: dict, now: float) -> tuple[int, dict]:

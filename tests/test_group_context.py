@@ -441,3 +441,19 @@ def test_playground_cannot_attach_to_a_real_ticket_even_for_same_owner(env):
     assert not result["ok"]
     with env.store.tx() as tx:
         assert not any(ch.startswith("web:") for ch in env.tickets.load(tx, ticket.id).subscriptions)
+
+
+def test_context_names_where_an_earlier_ticket_worked(env):
+    """同群上一张工单在哪个目录干的，带给下一张：定位阶段不用从头找仓库；只是参考，这次不一定相同。"""
+    configure(env, group_context_window_s=600, group_context_rounds=5)
+    t, source = task(env, "earlier", at=100)
+    current = save_trigger(env, "request", chat="oc_g", at=200, text="当前请求")
+    with env.store.tx() as tx:
+        row = tx.get("ticket", t.id)
+        tx.put("ticket", t.id, row | {"directory": "/repos/cpp-review", "gitee_repo": "ns/cpp-review"},
+               open=1, created_at=row["created_at"])
+        tx.put("card", source.id, {"phase": "done", "answer": "结论：超时", "ended_at": 150, "ticket_id": t.id},
+               ticket=t.id, state="done")
+        [turn] = Tickets.group_rounds(tx, current, env.configs.current())
+        assert turn["worked_in"] == "/repos/cpp-review（Gitee ns/cpp-review）"
+        assert "worked_in" in group_context(tx, current, env.configs.current()).split("```json")[0]   # 说明里交代了含义

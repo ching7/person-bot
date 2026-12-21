@@ -115,7 +115,7 @@ def test_page_has_repos_controls():
 
 def test_empty_state_texts_present():
     js = (WEB / "app.js").read_text()
-    for text in ("没有等你处理的事", "最近 48 小时完成", "最近 48 小时没有完成的工单", "全部工单 ›",
+    for text in ("没有等你处理的事", "最近 48 小时完成", "最近 48 小时没有完成的工单", "全部工单<Icon",
                  "今天还没有收到候选"):
         assert text in js, text
     assert "都处理完了。" not in js

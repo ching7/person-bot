@@ -4,11 +4,13 @@ from types import SimpleNamespace
 import pytest
 from tests.executor.test_runner import follow_up, make_ticket
 
+from tests.conftest import as_p2p
+
 from person_bot.cards import Cards
 from person_bot.config import ConfigStore
 from person_bot.effects import Effects
 from person_bot.ids import key
-from person_bot.model import Assignment, AssignmentState, Report, ReportState, Trigger
+from person_bot.model import Assignment, AssignmentState, Report, ReportState, Ticket, Trigger
 from person_bot.outbox import Outbox
 from person_bot.pbapi import PbApi
 from person_bot.router.commands import RouterCommands
@@ -72,28 +74,31 @@ def test_worker_ack_followup_opens_second_card(env):
     assert card(env, t.mandate.trigger_id)["ack"] == "收到"
 
 
-def test_reply_result_ready_finishes_card(env):
+def test_ready_report_finishes_card_directly(env):
+    """有卡片的 ready 由程序直接落到卡片上，不等 router；router 再发同一条结果是空操作。"""
     t = start(env)
     env.tickets.report(t.id, Report(ReportState.ready, "答案正文", 150.0), 150.0)
-    assert card(env, t.mandate.trigger_id)["phase"] == "running"  # end("completed") 不收尾
-    assert reply(env, purpose="result", ticket_id=t.id, text="答案正文")[0] == 200
     c = card(env, t.mandate.trigger_id)
-    assert c["phase"] == "done" and c["answer"] == "答案正文" and outbox(env, "result") == []
+    assert c["phase"] == "done" and c["answer"] == "答案正文"
+    assert reply(env, purpose="result", ticket_id=t.id, text="答案正文") == (200, {"queued": False})
+    assert card(env, t.mandate.trigger_id)["rev"] == c["rev"] and outbox(env, "result") == []
 
 
 def test_reply_result_blocked_marks_failed(env):
-    t = start(env)
+    t = as_p2p(env.store, start(env))
     env.tickets.report(t.id, Report(ReportState.blocked, "缺权限", 150.0), 150.0)
     assert reply(env, purpose="result", ticket_id=t.id, text="缺文档权限，没法查")[0] == 200
     c = card(env, t.mandate.trigger_id)
     assert c["phase"] == "failed" and c["note"] == "缺文档权限，没法查"
 
 
-def test_reply_result_too_long_rejected(env):
+def test_ready_report_over_card_limit_is_rejected(env):
     t = start(env)
-    env.tickets.report(t.id, Report(ReportState.ready, "字" * 6001, 150.0), 150.0)
-    code, data = reply(env, purpose="result", ticket_id=t.id, text="字" * 6001)
-    assert code == 400 and card(env, t.mandate.trigger_id)["phase"] == "running"
+    with pytest.raises(ValueError, match="6000"):
+        env.tickets.report(t.id, Report(ReportState.ready, "字" * 6001, 150.0), 150.0)
+    assert card(env, t.mandate.trigger_id)["phase"] == "running"
+    with env.store.tx() as tx:
+        assert not Ticket.from_json(tx.get("ticket", t.id)).reports      # 整条报告回滚，worker 精简后重报
 
 
 def test_reply_answer_goes_to_its_trigger_card(env):
@@ -108,7 +113,7 @@ def test_reply_answer_goes_to_its_trigger_card(env):
 
 
 def test_reply_attention_text_and_waiting(env):
-    t = start(env)
+    t = as_p2p(env.store, start(env))
     env.tickets.report(t.id, Report(ReportState.progress, "s", 150.0, question="用哪个环境？"), 150.0)
     assert reply(env, purpose="attention", ticket_id=t.id, human_action="用哪个环境？")[0] == 200
     [a] = outbox(env, "attention")
@@ -201,9 +206,9 @@ def test_router_cannot_step(env):
 def test_result_retry_is_deduped(env):
     t = start(env)
     env.tickets.report(t.id, Report(ReportState.ready, "答案", 150.0), 150.0)
-    assert reply(env, purpose="result", ticket_id=t.id, text="答案") == (200, {"queued": True})
     rev = card(env, t.mandate.trigger_id)["rev"]
-    assert reply(env, purpose="result", ticket_id=t.id, text="答案") == (200, {"queued": False})
+    for _ in range(2):  # 程序已直接落卡，router 的重试都按同一个键去重
+        assert reply(env, purpose="result", ticket_id=t.id, text="答案") == (200, {"queued": False})
     assert card(env, t.mandate.trigger_id)["rev"] == rev
 
 

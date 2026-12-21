@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.conftest import trig
+from tests.conftest import as_p2p, trig
 from tests.executor.test_runner import FakeTmux, env as exec_env, follow_up, load, make_ticket  # noqa: F401
 from tests.feishu.fixtures import CFG, EV_AT_BOT
 from tests.router.test_commands import env, worker  # noqa: F401
@@ -184,7 +184,7 @@ def test_ack_only_for_batched_triggers(env):
 
 # 升级的小问题：stop 只能停本话题的工单；attention 必须原样；route 的 items 校验
 def test_attention_text_cannot_replace_question(env):
-    t = make_ticket(env)
+    t = as_p2p(env.store, make_ticket(env))
     worker(env, t)
     env.tickets.report(t.id, Report(ReportState.progress, "s", 150.0, question="要发版本说明吗？"), 150.0)
     env.pb.handle("reply", "router-tok", {"purpose": "attention", "ticket_id": t.id,

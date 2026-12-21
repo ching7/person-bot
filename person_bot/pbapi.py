@@ -16,6 +16,10 @@ SUMMARY_LIMIT = 500
 # 最终结果只写要素（结论、依据、下一步、注意）。超了退回让 worker 精简：光靠提示词挡不住长篇大论（T-0014）。
 # 群里按类型表的 result_limit；私聊可以稍详细，但也有上限
 DM_RESULT_LIMIT = 1500
+# 提问、受阻都要带推荐做法：对方（群工单是林晓本人）看到的不能只是一个问句（2026-12-21，T-0054）
+QUESTION_LIMIT, RECOMMEND_LIMIT = 300, 200
+NEED_RECOMMEND = ("提问或报 blocked 时必须带 --recommend \"<你推荐怎么办，带一句理由>\"。"
+                  "先自己判断出一个推荐做法，对方只需要同意或改一句。")
 TOO_LONG = ("{where}的最终结果最多 {limit} 字，现在 {n} 字。按「结论 → 依据（≤3 条）→ 下一步 → 注意」重写，"
             "去掉排查经过、已做检查清单、文件路径与行号、代码片段；细节等对方追问再答。")
 
@@ -122,11 +126,19 @@ class PbApi:
             return 200, {"queued": self.tickets.ack(t.id, body["trigger_id"], body["text"], now)}
         if cmd == "report":
             err = self._too_long(t, body.get("summary") or "") if body.get("state") == "ready" else None
+            question, recommend = (body.get("question") or "").strip(), (body.get("recommend") or "").strip()
+            if not err and (question or body.get("state") == "blocked") and not recommend:
+                err = NEED_RECOMMEND
+            if not err and len(question) > QUESTION_LIMIT:
+                err = f"--question 最多 {QUESTION_LIMIT} 字，现在 {len(question)} 字。只问一件事，背景放 --summary。"
+            if not err and len(recommend) > RECOMMEND_LIMIT:
+                err = f"--recommend 最多 {RECOMMEND_LIMIT} 字，现在 {len(recommend)} 字。写做法和一句理由即可。"
             if err:
                 return 400, {"error": err}
             try:
-                r = Report(ReportState(body["state"]), body.get("summary") or "", now, body.get("question"),
-                           body.get("reply_to"), body.get("pr"), body.get("owner_todo"), body.get("owner_options"))
+                r = Report(ReportState(body["state"]), body.get("summary") or "", now, question or None,
+                           body.get("reply_to"), body.get("pr"), body.get("owner_todo"), body.get("owner_options"),
+                           recommend or None)
                 self.tickets.report(t.id, r, now)
             except (ValueError, KeyError) as e:
                 return 400, {"error": str(e)}

@@ -21,5 +21,8 @@ class FeishuChannel:
             if self.store is not None and r.message_id and row["channel"].startswith("oc_"):
                 with self.store.tx() as tx:
                     tx.kv_set(f"feishu-reply-thread:{r.message_id}", row["channel"])
+            elif self.store is not None and r.message_id and row.get("ticket_id") and row["purpose"] == "attention":
+                with self.store.tx() as tx:  # 本人引用这条私聊回复时，据此找回工单
+                    tx.kv_set(f"owner-ask:{r.message_id}", row["ticket_id"])
             return Outcome("sent")
         return Outcome("gone" if r.gone else "failed", f"{r.code} {r.msg}")

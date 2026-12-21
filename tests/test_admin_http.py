@@ -83,3 +83,26 @@ def test_root_favicon_served_from_static(srv, tmp_path):
     port, _ = srv
     (tmp_path / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
     assert req(port, "GET", "/favicon.ico")[0] == 200
+
+
+def test_page_load_burst_is_not_reset(srv, tmp_path):
+    """浏览器开页面时会同时发起多个请求。排队上限太小时，macOS 会直接重置多出来的连接，页面整页空白。"""
+    import threading
+    port, _ = srv
+    (tmp_path / "big.js").write_bytes(b"x" * 1_500_000)
+    count, results = 48, []
+    gate = threading.Barrier(count)
+
+    def load():
+        gate.wait()
+        try:
+            results.append(req(port, "GET", "/static/big.js")[0])
+        except OSError as e:
+            results.append(type(e).__name__)
+
+    threads = [threading.Thread(target=load) for _ in range(count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [200] * count

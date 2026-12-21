@@ -101,7 +101,7 @@ def environment_section(envs: tuple[Environment, ...], *, writes: bool = True) -
         lines.append(f"- **{e.name}**：{how}" + (f"\n  备注：{e.note}" if e.note else ""))
     return ("## 可访问的环境\n\n需要看现场时可以登录这些环境查日志、配置、进程和版本，登录命令已拼好。\n\n" + "\n".join(lines) +
             "\n\n" + ("- 默认只读。备注里明确允许的操作才可以做；重启服务、改配置、删数据、部署、执行写入类 SQL 等会影响别人的动作，"
-                      "先用 `pb report progress --question` 问林晓，得到明确同意再做。\n" if writes else
+                      "先用 `pb report progress --question … --recommend …` 问林晓，得到明确同意再做。\n" if writes else
                       "- 只读：只查看，不做任何修改，备注里写了允许的操作也不做；需要改动的，在结果的「下一步」里写明谁去做。\n") +
             "- 私钥只用来登录：不要读取、复制或输出私钥内容；服务器上的口令、令牌不要写进回复。\n"
             "- 连不上（超时、认证失败）就如实写进汇报，不要反复重试。\n"

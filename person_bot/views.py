@@ -128,6 +128,7 @@ class Views:
                 "worker_s": worker_seconds(t), "prs": list(t.prs), "created_at": t.created_at,
                 "ended_at": t.ended_at, "category": t.category,
                 "question": t.attention.question if t.attention else None,
+                "recommend": t.attention.recommend if t.attention else (t.reports[-1].recommend if t.reports else None),
                 "summary": (t.reports[-1].summary[:120] if t.reports else ""),
                 "from_gitee": bool(t.gitee_repo) and not any(d.path == t.directory for d in self.configs.current().directories),
                 "attach": f"tmux attach -t {a.session}" if a and a.session else None}

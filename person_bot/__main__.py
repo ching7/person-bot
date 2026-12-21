@@ -262,6 +262,7 @@ def serve(state: Path, port: int = 8787) -> None:
     every(600, "chat-names", lambda now: fill_chat_names(app.store, app.api, now))
     every(app.group_reconciler.interval_s, "groups", app.group_reconciler.run_once)  # 启动即对账一次，之后每小时
     every(3600, "user-names", lambda now: fill_user_names(app.store, app.api, now))
+    every(60, "owner-asks", app.tickets.remind_owner_asks)   # 私聊问过本人半小时没答复：再私聊提醒一次
     every(3, "file-release", app.files.run_once)   # 本人放行的文件：上传云文档并把链接发到原话题
     every(600, "review", lambda now: weekly_review(app, now))   # 每周一 9 点后把复盘私聊给本人
     every(86400, "purge", app.intake.purge_text)

@@ -140,3 +140,24 @@ def test_dsh_resume_id_never_uses_global_history(tmp_path):
     assert a.resume_id(None, tmp_path) == sid
     assert a.resume_id(sid, tmp_path) == sid
     assert a.resume_id('someone-elses-session', tmp_path) is None
+
+
+def test_codex_trusts_workdir(tmp_path):
+    """启动目录声明为已信任，不弹「Trust this folder?」：免审批参数跳不过这个框，没人在场会一直停在那里。
+    用内联表：点号写法 projects."<目录>".trust_level 会被按点切开，路径里有点就报错退出（0.179.0 实测）。"""
+    prompt = tmp_path / "p.md"
+    prompt.write_text("规则")
+    adapter = adapter_for("codex", codex_sessions=tmp_path / "sessions")
+    base = dict(session_id="sid", prompt_file=prompt, settings_file=Path("/s"), add_dirs=[], first_message="hi", pb=PB)
+    want = ("-c", 'projects={"/w/a.b"={trust_level="trusted"}}')
+    for kw in ({"resume": False}, {"resume": True}, {"resume": False, "restricted": True}):
+        argv = adapter.argv(**base, workdir=Path("/w/a.b"), **kw)
+        assert want in set(zip(argv, argv[1:]))
+    assert not any(a.startswith("projects=") for a in adapter.argv(**base, resume=False))
+
+
+def test_codex_worker_runs_without_the_personal_memories_feature():
+    """用户自己的 Codex 配置开了 memories：worker 会去整理 ~/.codex/memories，被「只写工作目录」拦下后报 blocked（T-0053）。
+    router 模式本来就关（DISABLED），worker 模式同样关掉。"""
+    argv = _argv("codex")
+    assert ("--disable", "memories") in set(zip(argv, argv[1:]))

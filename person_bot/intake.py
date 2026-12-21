@@ -57,6 +57,11 @@ OWNER_YES = re.compile(r"(?:1|①|一|确认|同意|可以|放行|发吧?|好的
 OWNER_NO = re.compile(r"(?:2|②|二|不|否|不发|不行|不同意|不可以|拒绝|不处理|不用|算了|no)", re.I)
 
 
+# 本人答复群工单的提问：「按推荐」即采纳 worker 推荐的做法；以工单号开头指明答哪一张
+TAKE_RECOMMEND = re.compile(r"就?(?:按|照|同意|采纳)你?的?(?:推荐|建议)(?:办|来|做|执行|处理)?")
+ASK_LABEL = re.compile(r"(?:T-?|#)(\d{1,6})[\s:：,，]*", re.I)
+
+
 class Intake:
     def __init__(self, store: Store, configs: ConfigStore, tickets: Any, repairs: Any = None):
         self.store = store
@@ -109,6 +114,9 @@ class Intake:
         decided = self.repairs.dm_reply(tx, trigger, config, now) if self.repairs else None
         if decided is not None:
             return decided
+        answered = self._owner_ask_reply(tx, trigger, config, now)
+        if answered is not None:
+            return answered
         done = self._owner_todo_reply(tx, trigger, config, now)
         if done is not None:
             return done
@@ -311,6 +319,47 @@ class Intake:
                                   channel=f"user:{trigger.actor}", purpose="notice", text=reply, reply_to=None,
                                   now=now, limit=max(len(reply), 100))
         return "owner-todo", "私聊处理本人待办", [x["ticket_id"] for x in hit]
+
+    def _owner_ask_reply(self, tx: Tx, trigger: Trigger, config, now: float) -> tuple[str, str, list[str]] | None:
+        """林晓私聊里答复群工单的提问或受阻（程序此前私聊问过她）：引用那条消息，或以工单号开头；
+        只有一条在等、且还在私聊接续窗口内时，直接回也算。她的话送回工单，回「按推荐」即采纳推荐做法。"""
+        if (trigger.source != "feishu" or trigger.actor_kind != ActorKind.person or trigger.chat_type != "p2p"
+                or trigger.actor != config.owner_open_id or not hasattr(self.tickets, "owner_asks")):
+            return None
+        asks, text = self.tickets.owner_asks(tx), (trigger.text or "").strip()
+        if not asks or not text:
+            return None
+        parent, m = trigger.meta.get("parent_id"), ASK_LABEL.match(text)
+        if parent:
+            quoted = tx.kv_get(f"owner-ask:{parent}")
+            target = next((a for a in asks if a["ticket_id"] == quoted), None)
+        elif m:
+            target = next((a for a in asks if a["short"] == f"T-{int(m.group(1)):04d}"), None)
+            text = text[m.end():].strip()
+        else:
+            if self._dm_todos(tx):  # 还有二选一的待办在等：这句短答复先归它
+                return None
+            fresh = [a for a in asks if now - a["at"] <= config.dm_window_s]
+            if len(fresh) > 1:
+                labels = "、".join(a["short"] for a in fresh)
+                self._notice_owner(tx, trigger, f"有 {len(fresh)} 个工单在等你答复（{labels}），分不清这条是答哪个。"
+                                                "请引用对应那条消息回复，或以工单号开头。", now)
+                return "ambiguous", "本人回复没有唯一的待答工单", []
+            target = fresh[0] if fresh else None
+        if target is None or not text:
+            return None  # 引用的是别的消息、工单号对不上、过了窗口：照常处理
+        if trigger.at < target["at"]:
+            return "filtered", "消息早于提问", []
+        if TAKE_RECOMMEND.fullmatch(text.strip("。.!！，, ")) and target["recommend"]:
+            text = f"按推荐办：{target['recommend']}"
+        self.tickets.owner_reply(tx, target["ticket_id"], text, now)
+        self._notice_owner(tx, trigger, f"{target['short']} 已收到你的答复，继续处理。", now)
+        return "owner-answer", "私聊答复群工单", [target["ticket_id"]]
+
+    def _notice_owner(self, tx: Tx, trigger: Trigger, text: str, now: float) -> None:
+        self.tickets.outbox.queue(tx, key=key("notice", "owner-ask", trigger.id), ticket_id=None, worker=None,
+                                  channel=f"user:{trigger.actor}", purpose="notice", text=text, reply_to=None,
+                                  now=now, limit=max(len(text), 100))
 
     def _tell_owner(self, tx: Tx, ticket_id: str, trigger: Trigger, text: str, now: float) -> None:
         self.tickets.outbox.queue(tx, key=key("notice", "repo-choice", trigger.id), ticket_id=ticket_id, worker=None,

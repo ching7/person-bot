@@ -8,6 +8,7 @@ from person_bot.config import Config, Directory
 from person_bot.agents import adapter_for
 from person_bot.executor.launch import compose_prompt, first_message
 from person_bot.ids import key
+from person_bot.probe import _spec
 from person_bot.model import ActorKind, Addressed, Trigger
 
 PROMPTS = Path(__file__).resolve().parents[2] / "prompts"
@@ -52,11 +53,13 @@ def test_dsh_argv_uses_dst_with_overlay(tmp_path):
     (tmp_path / "p.md").write_text("工作规则")
     new = adapter_for("dsh").argv(session_id=None, prompt_file=tmp_path / "p.md", settings_file=tmp_path / "o.yml",
                       add_dirs=[], first_message="[input:x] hello", pb=PB, resume=False, workdir=Path("/w/t1"))
-    assert new[:5] == ["dst", "--patch", str(tmp_path / "o.yml"), "/w/t1", "--"]
+    dst = str(Path.home() / ".local/bin/dst")
+    assert _spec("dsh")["bin"] == dst
+    assert new[:5] == [dst, "--patch", str(tmp_path / "o.yml"), "/w/t1", "--"]
     assert new[5].startswith("[input:x] hello") and "工作规则" in new[5]
     res = adapter_for("dsh").argv(session_id=None, prompt_file=tmp_path / "p.md", settings_file=tmp_path / "o.yml",
                       add_dirs=[], first_message="x", pb=PB, resume=True, workdir=Path("/w/t1"))
-    assert res == ["dst", "--patch", str(tmp_path / "o.yml"), "/w/t1", "-c"]
+    assert res == [dst, "--patch", str(tmp_path / "o.yml"), "/w/t1", "-c"]
 
 
 def test_dst_overlay_enables_bell(tmp_path):

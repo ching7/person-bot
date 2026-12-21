@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import pytest
 from tests.executor.test_runner import make_ticket  # noqa: F401
 
+from tests.conftest import as_p2p
+
 from person_bot.config import ConfigStore
 from person_bot.effects import Effects
 from person_bot.evals import Evals
@@ -75,7 +77,7 @@ def test_result_requires_ready(env):
 
 
 def test_attention_must_copy_question(env):
-    t = make_ticket(env)
+    t = as_p2p(env.store, make_ticket(env))
     worker(env, t)
     env.tickets.report(t.id, Report(ReportState.progress, "s", 150.0, question="要发版本说明吗？"), 150.0)
     bad = env.pb.handle("reply", "router-tok", {"purpose": "attention", "ticket_id": t.id, "human_action": "发吗"})
@@ -115,7 +117,7 @@ def test_too_long_is_400(env):
 
 
 def test_reports_and_follow_ups_reach_router(env):
-    t = make_ticket(env)
+    t = as_p2p(env.store, make_ticket(env))
     worker(env, t)
     env.tickets.report(t.id, Report(ReportState.blocked, "缺权限", 150.0), 150.0)
     env.tickets.report(t.id, Report(ReportState.progress, "进行中", 151.0), 151.0)

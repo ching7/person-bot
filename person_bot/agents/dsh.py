@@ -7,6 +7,8 @@ from .base import CliAdapter
 
 
 class DshAdapter(CliAdapter):
+    # 独立引擎包装脚本，避免 tmux 的 PATH 选中使用 Desktop 引擎的 Homebrew 启动器。
+    launcher = str(Path.home() / ".local/bin/dst")
     name = "dsh"
     login_hint = "dst 里的 /auth login"
     bell_hook = True
@@ -64,9 +66,9 @@ class DshAdapter(CliAdapter):
             if restricted:
                 if not session_id:
                     raise ValueError("DSH router 恢复必须指定自己的会话 ID")
-                return ["dst", "--patch", str(settings_file), *target, "--resume", session_id]
-            return ["dst", "--patch", str(settings_file), *target, "-c"]
-        return ["dst", "--patch", str(settings_file), *target, "--",
+                return [self.launcher, "--patch", str(settings_file), *target, "--resume", session_id]
+            return [self.launcher, "--patch", str(settings_file), *target, "-c"]
+        return [self.launcher, "--patch", str(settings_file), *target, "--",
                 f"{first_message}\n你的工作规则在 {prompt_file}，开始任何工作前先完整阅读并严格遵守。"]
 
     def received(self, ids, prefix, *, screen, transcript, started_at, session_id) -> set[str]:

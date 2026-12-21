@@ -143,6 +143,9 @@ def start_http_server(port: int, *, snapshot: Callable[[], dict],
         def log_message(self, *args) -> None:
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128  # 默认只排 5 个；浏览器开页面时并发取静态文件，多出来的连接会被 macOS 直接重置
+
+    server = Server(("127.0.0.1", port), Handler)
     threading.Thread(target=server.serve_forever, name="http", daemon=True).start()
     return server

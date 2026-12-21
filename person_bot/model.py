@@ -151,6 +151,7 @@ class Attention(Json):
     question: str
     trigger_id: str | None
     candidates: tuple[str, ...] = ()   # 等选仓库时的候选仓库（namespace/path）
+    recommend: str | None = None       # worker 推荐的做法：和问题一起给被问的人看
 
 
 @dataclasses.dataclass(frozen=True)
@@ -163,6 +164,7 @@ class Report(Json):
     pr: str | None = None
     owner_todo: str | None = None     # 只有本人能做的事：程序会私聊本人并列进后台「待处理」
     owner_options: str | None = None  # 给本人的两个选项，"A|B"；她选的那个会送回工单
+    recommend: str | None = None      # 提问或受阻时 worker 推荐的做法（带理由），不能只丢一个问句
 
 
 @dataclasses.dataclass(frozen=True)

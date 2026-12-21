@@ -86,8 +86,14 @@ class CodexAdapter(CliAdapter):
         else:
             # 规则放文件里，命令行只放指引：tmux 拒绝超过约 16KB 的命令行（审阅实测）
             rules = f"你的工作规则在 {prompt_file}，开始任何工作前先完整阅读并严格遵守。"
-            mode = ["--dangerously-bypass-approvals-and-sandbox", "--enable", "hooks", "--dangerously-bypass-hook-trust"]
+            # 用户自己的配置开了 memories：worker 会去整理 ~/.codex/memories，被「只写工作目录」拦下后报 blocked（T-0053）
+            mode = ["--dangerously-bypass-approvals-and-sandbox", "--enable", "hooks", "--disable", "memories",
+                    "--dangerously-bypass-hook-trust"]
         opts = ["-c", "developer_instructions=" + json.dumps(rules, ensure_ascii=False)]
+        if workdir:
+            # 没信任过的目录会弹「Trust this folder?」，免审批参数跳不过，没人在场就一直停着（2026-12-21 T-0053）。
+            # 只对本次启动生效，不写 config.toml。用内联表：点号写法会被按点切开，路径里有点就报错退出。
+            opts += ["-c", f'projects={{{json.dumps(str(workdir), ensure_ascii=False)}={{trust_level="trusted"}}}}']
         if restricted:
             opts += ["-c", "notify=" + json.dumps([str(pb), "hook", "codex-notify"], ensure_ascii=False)]
         else:

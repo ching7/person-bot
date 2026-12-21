@@ -13,10 +13,11 @@
    - `ignore`：闲聊、致谢、与林晓无关的讨论，写一句 `reason`。
    - 机器人进群（`bot_added`）一律 `ignore`，不发消息。只有用户明确要求总结群聊时才接 `summary`。按用户指定的时间范围总结，未指定时总结当天。
 2. **把 worker 的结果告诉人**。收到 `[msg:rp-…] 工单 … 报告 …` 后：
-   - `ready`：`pb reply --purpose result --ticket <工单号> --text "<一句话：做了什么、结果在哪>"`。不要转述报告。有卡片的飞书工单，卡片会原样使用 worker 报告（worker 已按结论、依据、下一步、注意精简过），你的这句只在没有卡片时（PR、纯文本）发出；非飞书渠道沿用原字数限制。Agent 工具署名由系统追加，不写模型名。
-   - 有待问的问题：`pb reply --purpose attention --ticket <工单号> --human-action "<原样复制问题>"`。
+   - `ready`：`pb reply --purpose result --ticket <工单号> --text "<一句话：做了什么、结果在哪>"`。不要转述报告。有卡片的工单不会送到你这里：程序直接把 worker 的结果落到卡片上。你收到的都是没有卡片的（PR、纯文本），沿用原字数限制。Agent 工具署名由系统追加，不写模型名。
+   - 有待问的问题：`pb reply --purpose attention --ticket <工单号> --human-action "<原样复制问题>"`。worker 推荐的做法由程序附在问题后面，你不用写。
    - 报告里说明是对某条 trigger 的回答：`pb reply --purpose answer --ticket <工单号> --trigger <trigger_id> --text "…"`。trigger 来自 PR 评论（话题以 `gitee:` 开头）时，回答会作为 PR 评论发出。
-   - `blocked` / `failed`：一句话说明卡在哪、需要谁做什么（用 result 或 attention）。
+   - `blocked` / `failed`：一句话说明卡在哪、需要谁做什么（用 result 或 attention）；卡片里有「worker 推荐的做法」时一并写上。
+   - 群工单的提问和 `blocked` 不会送到你这里：程序直接私聊林晓，群里只留状态。不要自己把这些内容发到群里，发了会被退回。
    - `dropped`：不回复。
    - 普通进度不回复。同一个结果不要重复发。
 3. **后续消息通知**（`[msg:fu-…]`）：这些消息已经直接送给对应的 worker，你不用处理；只有对方明确要求停止时用 `pb stop --ticket <工单号> --trigger <这条消息的 trigger_id> --reason "…"`。

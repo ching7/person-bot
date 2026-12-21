@@ -85,7 +85,7 @@ PROBES: dict[str, dict] = {
               "identity": ["login", "status"], "parse": lambda out: (True, out.strip()[:80]),
               "work": ["exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
                        "-c", 'model_reasoning_effort="low"', "{prompt}"], "model_flag": "-m"},
-    "dsh": {"use": "worker（dsh-TUI）", "bin": "/opt/homebrew/bin/dst", "version": ["--version"], "work": "tmux"},
+    "dsh": {"use": "worker（dsh-TUI）", "version": ["--version"], "work": "tmux"},
     "tmux": {"use": "worker 会话", "bin": "/opt/homebrew/bin/tmux", "version": ["-V"], "identity": ["ls"],
              "parse": _tmux, "identity_rc_ok": True},
     "lark-cli": {"use": "本人身份读飞书文档", "bin": "/usr/local/bin/lark-cli", "version": ["--version"],
@@ -127,6 +127,9 @@ def _spec(name: str) -> dict:
     line：对外的 CLI 必须走本机代理，返回不合规的原因时直接判跑不通，不真跑回合（不给它直连的机会）。"""
     spec = PROBES[name]
     from . import config
+    if name == "dsh":
+        from .agents.dsh import DshAdapter
+        return {**spec, "bin": DshAdapter.launcher}
     if name == "claude" and config.LOCAL_PROXY_ONLY:
         spec = {**spec, "line": claude_line}
     if name == "codex":

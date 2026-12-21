@@ -433,7 +433,7 @@ def test_dsh_router_bell_confirms_turn_and_recovers_own_session(env):
     env.configs.save({'router_cli': 'dsh'}, env.configs.current().version, 'dsh', 1)
     env.rs.run_once(100)
     [new] = env.tmux.of('new')
-    assert new[1] == 'pb-router-dsh' and new[3][0] == 'dst'
+    assert new[1] == 'pb-router-dsh' and new[3][0] == str(Path.home() / '.local/bin/dst')
     assert new[4]['DSH_PERMISSION_MODE'] == 'read-only' and new[4]['DSH_TUI_PRESET'] == 'minimal'
     assert env.tmux.of('bell')[0][1] == 'pb-router-dsh'
     sid = '12345678-1234-1234-1234-123456789abc'

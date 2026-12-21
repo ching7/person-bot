@@ -38,6 +38,15 @@ def ticket(id):
     return SimpleNamespace(id=id)
 
 
+def as_p2p(store, t):
+    """把工单的来源消息改成私聊。群工单的提问、受阻由程序直接私聊本人（tests/test_owner_asks.py），
+    经 router 转给对方的这条路只剩私聊工单在走。"""
+    with store.tx() as tx:
+        row = tx.get("trigger", t.mandate.trigger_id)
+        tx.put("trigger", row["id"], row | {"chat_type": "p2p"}, at=row["at"])
+    return t
+
+
 class FakeOutbox:
     def __init__(self):
         self.queued = []
