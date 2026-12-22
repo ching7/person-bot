@@ -30,6 +30,11 @@ class CliAdapter(ABC):
     trust_prompt: bool = False   # 启动时会弹「信任此目录」确认框、需要代答
     bell_hook: bool = False      # 回合结束靠终端响铃通知（tmux alert-bell 钩子回调）
 
+    def taken(self, ids, prefix, *, transcript) -> set[str]:
+        """received 确认送进 CLI 的消息里，模型已经读到的那些。只有会把回合中收到的消息先排队、
+        且排队也写进会话记录的 CLI 才需要区分（Claude）。"""
+        return set(ids)
+
     def options(self) -> dict:
         return {"model_supported": True, "models": [], "efforts": [],
                 "default_model": "", "default_effort": "", "note": ""}

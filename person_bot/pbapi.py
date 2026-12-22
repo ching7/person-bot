@@ -64,6 +64,7 @@ class PbApi:
         self.cards = cards  # pb step 写到回复卡片（流式卡片设计 §4.2）
         self.grant = None   # Admin.grant：林晓在工单里让 bot 加白名单（启动时接上）
         self.files = None   # FileDelivery：worker 把产出的文件发回原话题（启动时接上）
+        self.attachments = None  # Attachments：pb read --around 给相邻消息的附件补本地路径（启动时接上）
 
     def _ticket(self, token: str) -> Ticket | None:
         if not token:
@@ -154,7 +155,7 @@ class PbApi:
                 self.tickets.unsubscribe(tx, t.id, body["thread"])
             return 200, {"ok": True}
         if cmd == "read":
-            return 200, self._read(t, body["id"])
+            return 200, self._read(t, body["id"], bool(body.get("around")))
         if cmd == "grant":
             return self._grant(t, body, now)
         if cmd in ("gap", "effect"):  # 只进事件日志，供复盘；text 是 worker 自己写的一句话，不是消息正文
@@ -198,16 +199,24 @@ class PbApi:
             return 200, {"ok": True, "shown": shown}
         return 404, {"error": f"未知命令 {cmd}"}
 
-    def _read(self, t: Ticket, ident: str) -> dict:
+    def _read(self, t: Ticket, ident: str, around: bool = False) -> dict:
+        inputs = {i.trigger_id for i in t.inputs if i.kind == "trigger"}
         with self.store.tx() as tx:
             if ident == t.id:
                 return {"ticket": t.to_json()}
-            inputs = {i.trigger_id for i in t.inputs if i.kind == "trigger"}
-            if ident in inputs:
-                return {"trigger": tx.get("trigger", ident)}
-            msgs = [r for r in tx.select("trigger", order="at")
-                    if r["id"] in inputs and ident in r.get("threads", [])][-50:]
-            return {"thread": ident, "messages": msgs}
+            if ident not in inputs:
+                msgs = [r for r in tx.select("trigger", order="at")
+                        if r["id"] in inputs and ident in r.get("threads", [])][-50:]
+                return {"thread": ident, "messages": msgs}
+            row = tx.get("trigger", ident)
+            turns = self.tickets.around(tx, row, self.tickets.configs.current()) if around else None
+        if turns is None:
+            return {"trigger": row}
+        for turn in turns if self.attachments is not None else []:  # 附件下载要联网，放在事务外
+            listed = self.attachments.describe(turn["trigger_id"])
+            if listed:
+                turn["attachments"] = [line.lstrip("- ") for line in listed.splitlines()]
+        return {"trigger": row, "around": turns}
 
 
 def last_screen_reply(screen: str) -> str:
@@ -266,8 +275,12 @@ class Hooks:
         if t.assignments[-1].state != AssignmentState.running:
             # 工单已结束：只记回合结束（执行器据此收尾退出 CLI），不再补记汇报
             if source in ("claude-stop", "codex-notify", "dst-bell"):
+                a, now = t.assignments[-1], self.clock()
                 with self.store.tx() as tx:
-                    self.tickets.assignment_update(tx, t.id, turn_ended_at=self.clock())
+                    self.tickets.assignment_update(tx, t.id, turn_ended_at=now)
+                    if a.turn_started_at and (a.turn_ended_at or 0) < a.turn_started_at and hasattr(self.tickets, "event"):
+                        self.tickets.event(tx, t, "turn", now, "worker", duration_s=round(now - a.turn_started_at),
+                                           cli=a.cli, pool=a.pool)  # 汇报即结束的那一轮也记，复盘才算得出 worker 干了多久
             return
         a, now = t.assignments[-1], self.clock()
         if source == "claude-tool":

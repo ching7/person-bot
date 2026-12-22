@@ -27,6 +27,8 @@ EVENTS = {
     "owner_step_in": "本人在工单话题里发话",
     "followup": "请求人在结果后再次发话",
     "notify_fail": "通知或回复没送达",
+    "review_item": "本人对复盘里一条建议的处理结论",
+    "feedback": "有人在结果卡片上点赞或点踩",
 }
 
 

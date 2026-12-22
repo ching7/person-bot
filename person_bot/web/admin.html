@@ -306,6 +306,16 @@ table.dur tr+tr td{border-top:1px solid var(--line)}
 .bars .bar span{position:absolute;left:0;right:0;bottom:calc(100% + 2px);text-align:center;font-size:11px;color:var(--ink3);font-variant-numeric:tabular-nums}
 .axis{display:flex;gap:4px;font-size:11px;color:var(--ink3);margin-top:8px;border-top:1px solid var(--line);padding-top:5px;font-variant-numeric:tabular-nums}.axis span{flex:1;text-align:center;overflow:hidden;white-space:nowrap}
 .seg-tabs{margin-top:16px}
+/* 复盘：统计页的第二个视图 */
+.view-switch{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.review-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 12px;font-size:12.5px}
+.review-period{width:168px}
+.review-card{margin-top:12px}
+.review-item{display:grid;grid-template-columns:minmax(0,1fr) 96px minmax(160px,300px) auto;gap:8px;align-items:center;padding:9px 0;border-top:1px solid var(--line);font-size:13.5px}
+.review-item.off .t{color:var(--ink3)}
+.review-todo{padding:4px 0;font-size:13.5px}
+.review-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.75 var(--sans);color:var(--ink2)}
+@media (max-width:900px){.review-item{grid-template-columns:minmax(0,1fr)}}
 
 /* ---- 配置：左侧分类导航，右侧当前子页 ---- */
 .config-page>.sub{margin-bottom:12px;font-size:12.5px}

@@ -140,6 +140,8 @@ class RouterCommands:
         ident = body["id"]
         with self.store.tx() as tx:
             row = tx.get("trigger", ident) or tx.get("ticket", ident)
+            if row and body.get("around") and "actor" in row:  # 消息前后各几条；附件只看标记，不下载
+                return 200, {"item": row, "around": self.tickets.around(tx, row, self.configs.current())}
             if row:
                 return 200, {"item": row}
             msgs = [r for r in tx.select("trigger", order="at") if ident in r.get("threads", [])][-50:]

@@ -1,10 +1,12 @@
 """送进 router 会话的消息文本：候选卡片、后续消息通知、worker 报告、规则变更（spec §6.2）。"""
 from __future__ import annotations
 
+import re
+
 from ..config import Config
 from ..evals import Batch
 from ..ids import short
-from ..model import Report, Ticket, Trigger
+from ..model import Report, Ticket, TicketState, Trigger
 
 TEXT_LIMIT = 1500
 
@@ -39,6 +41,14 @@ def candidate_card(batch: Batch, triggers: list[Trigger], thread_tickets: list[T
         lines.append(f"\n## trigger {t.id}\n- 发起人：{_who(t.actor, config)}\n- 接收方式：{t.addressed.value if t.addressed else '无'}"
                      f"\n- 会话：{t.chat_id}（{t.chat_type}）" + _group_lines(t, config, chat_names or {})
                      + f"\n- 正文：\n{text}")
+        if t.source == "feishu" and not re.sub(r"@\S+", "", text).strip() and not t.meta.get("attachments"):
+            lines.append(f"这条消息只 @ 了人、没有正文：要说的事多半在同一个人紧挨着发的消息里（图片、文件、上一句话）。"
+                         f"先执行 pb read {t.id} --around 看前后各 5 条再决定，确实没有内容才 ignore。")
+        unread = [x for x in thread_tickets if x.state == TicketState.ended
+                  and any(i.trigger_id == t.id and i.handed_back and not i.read for i in x.inputs)]
+        if unread:
+            lines.append(f"这条消息在工单 {short(unread[0].id, unread[0].seq)} 结束时 worker 还没读到，所以放回来研判："
+                         "是对该工单的追问或补充就 attach 回去（续跑原会话），另一件事才 accept。")
         candidates = (recent or {}).get(t.id, [])
         if candidates:
             lines.append("\n### 同群同发起人的近期工单候选\n" + "\n".join(_ticket_line(c) for c in candidates))

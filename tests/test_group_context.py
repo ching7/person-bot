@@ -457,3 +457,21 @@ def test_context_names_where_an_earlier_ticket_worked(env):
         [turn] = Tickets.group_rounds(tx, current, env.configs.current())
         assert turn["worked_in"] == "/repos/cpp-review（Gitee ns/cpp-review）"
         assert "worked_in" in group_context(tx, current, env.configs.current()).split("```json")[0]   # 说明里交代了含义
+
+
+def test_message_unread_when_the_ticket_ended_is_attached_back_by_the_router(env):
+    """整条链路（T-0055）：引用工单话题的补充还排在 CLI 里，工单结束 → 放回研判 → router 接回 → 原工单恢复、重新送达。"""
+    t, source = task(env)
+    more = trig("more", actor=ME, chat="oc_g", thread=source.threads[0], at=110, addressed=Addressed.mention_bot,
+                text="具体的报错可以参考这个")
+    assert env.intake.receive(more, 110) == "delivered"
+    env.tickets.report(t.id, Report(ReportState.ready, "第一版结论", 115), 115)
+    [batch] = env.evals.start_ready(now=116)
+    assert batch.trigger_ids == (more.id,)
+    [r] = env.evals.decide(batch.eval_id, [{"trigger_id": more.id, "kind": "attach", "ticket_id": t.id}], now=120)
+    assert r["ok"] and r["ticket_id"] == t.id
+    with env.store.tx() as tx:
+        back = env.tickets.load(tx, t.id)
+        redelivered = [i for i in back.inputs if i.trigger_id == more.id and not i.handed_back]
+        assert back.state.value == "open" and len(redelivered) == 1
+        assert tx.get("effect", f"delivery:{redelivered[0].id}") and tx.get("effect", f"launch:{t.id}")

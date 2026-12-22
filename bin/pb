@@ -17,6 +17,8 @@
   pb step [--trigger <trigger_id>] --text "<一句话，≤120 字>"         （飞书工单：在回复卡片上显示一个步骤）
   pb unrelated --thread <话题> --reason "…"
   pb read <trigger_id | 话题 | 工单号>
+  pb read <trigger_id> --around                              （连同它在群里前后各 5 条消息一起读，附件给出本地路径；
+                                                              正文为空，或说「见上面的图 / 日志」而本条没带附件时用）
   pb repos <关键词…>                                          （查 Gitee 仓库目录，关键词用空格分隔；判断在哪个仓库干时用）
   pb workspace <已配置目录> [--note "交接说明"]                （申请可写工作目录；程序在该目录重新拉起你）
   pb workspace --gitee <namespace/path> [--note "…"]          （Gitee 仓库，本地没有就先克隆）
@@ -142,6 +144,8 @@ def main(argv: list[str]) -> int:
         body["state"], rest = rest[0], rest[1:]
     elif cmd == "read":
         body["id"], rest = rest[0], rest[1:]
+        if "--around" in rest:
+            body["around"], rest = True, [r for r in rest if r != "--around"]
     elif cmd == "workspace":  # pb workspace <目录> | --gitee <仓库> | --ask "…" [--candidates a,b] [--note "…"]
         if rest and not rest[0].startswith("--"):
             body["directory"], rest = rest[0], rest[1:]

@@ -161,3 +161,22 @@ def test_codex_worker_runs_without_the_personal_memories_feature():
     router 模式本来就关（DISABLED），worker 模式同样关掉。"""
     argv = _argv("codex")
     assert ("--disable", "memories") in set(zip(argv, argv[1:]))
+
+
+def test_claude_message_queued_behind_the_current_step_is_not_read_yet(tmp_path):
+    """回合进行中贴进去的消息，Claude 先记一条排队，等当前工具调用结束才交给模型（T-0055）。"""
+    queued = '{"type":"queue-operation","operation":"enqueue","content":"[input:i1] 具体的报错可以参考这个"}\n'
+    taken = '{"parentUuid":"p","attachment":{"type":"queued_command","prompt":"[input:i1] 具体的报错可以参考这个"}}\n'
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(queued)
+    claude = adapter_for("claude")
+    landed = claude.received(["i1", "i2"], "input", screen=lambda: "", transcript=str(transcript), started_at=0,
+                             session_id="s")
+    assert landed == {"i1"} and claude.taken(["i1"], "input", transcript=str(transcript)) == set()
+    transcript.write_text(queued + queued.replace("enqueue", "remove") + taken)
+    assert claude.taken(["i1"], "input", transcript=str(transcript)) == {"i1"}
+
+
+@pytest.mark.parametrize("n", ["codex", "dsh"])
+def test_other_clis_count_a_received_message_as_read(n):
+    assert adapter_for(n).taken(["i1"], "input", transcript=None) == {"i1"}

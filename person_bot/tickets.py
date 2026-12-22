@@ -52,7 +52,8 @@ OWNER_TODO_OPTION_LIMIT = 20
 OWNER_TODO_KEEP = 200  # kv 里保留的条数（含已处理的），供复盘
 # 群工单的提问与受阻只私聊本人，群里的卡片只留状态（2026-12-21，T-0054：问题被原样发进了客户群）
 ASK_CARD_NOTE = "已私下向林晓确认，她答复后继续"
-OWNER_ASK_REMIND_S = 1800  # 私聊问过本人半小时没答复：再私聊提醒一次，群里不加内容
+AROUND = 5                  # pb read --around：前后各看几条
+OWNER_ASK_REMIND_S = 1800  # 私聊问过本人、或留了待办，半小时没动静：再私聊提醒一次，群里不加内容
 BLOCKED_CARD_NOTE = "处理受阻，已转林晓，她答复后继续"
 HANDOFF_LIMIT = 1000
 REPO_QUESTION_LIMIT = 200
@@ -340,8 +341,11 @@ class Tickets:
     def deliver(self, tx: Tx, ticket_id: str, trigger: Trigger, owned: bool, now: float, notify: bool = True) -> None:
         t = self.load(tx, ticket_id)
         iid = key("input", ticket_id, "trigger", trigger.id)
-        if any(i.id == iid for i in t.inputs):
+        again = [i for i in t.inputs if i.trigger_id == trigger.id and i.kind == "trigger"]
+        if any(not i.handed_back for i in again):
             return
+        if again:  # 交回过又被挂回来（如结束时 worker 没读到、router 接回原工单）：换个 id 重新送，不会被当成重复
+            iid = key("input", ticket_id, "trigger", trigger.id, repr(now))
         t = replace(t, inputs=t.inputs + (Input(iid, "trigger", trigger.id, None, now, owned=owned),))
         self.save(tx, t)
         self._log_person_input(tx, t, trigger, now)
@@ -441,6 +445,38 @@ class Tickets:
                 self.outbox.queue(tx, key=key("owner-ask-remind", a["ticket_id"], repr(a["at"])), ticket_id=a["ticket_id"],
                                   worker=None, channel=f"user:{self.configs.current().owner_open_id}",
                                   purpose="attention", text=dm, reply_to=None, now=now, limit=len(dm))
+
+    def feedback(self, trigger_id: str, open_id: str, vote: str, now: float, message_id: str | None = None) -> bool:
+        """有人在结果卡片上点了赞或踩：记到卡片上，并进事件日志供复盘。事件里不放 open_id，只放区分投票人用的摘要。
+        返回这一票记没记上；这张卡片已经有人评价过，或已经不能评价，都是 False。"""
+        with self.store.tx() as tx:
+            if self.cards is None or not self.cards.vote(tx, trigger_id, open_id, vote, now, message_id):
+                return False
+            ticket_id = self.cards.get(tx, trigger_id)["ticket_id"]
+            if ticket_id:
+                t = self.load(tx, ticket_id)
+                by = "requester" if open_id == t.mandate.actor else self.role(open_id)
+                self.event(tx, t, "feedback", now, by, vote=vote, card=trigger_id, voter=key("voter", open_id)[:8],
+                           cli=t.cli, worker=t.worker.value)
+        return True
+
+    def remind_owner_todos(self, now: float) -> None:
+        """留给本人的待办半小时还没处理：再私聊提醒一次（每条只一次）。同一张工单正在等她答复提问的，
+        由上面那条提醒去说，这里不重复；后台演练的工单只列在后台。"""
+        with self.store.tx() as tx:
+            asking = {a["ticket_id"] for a in self.owner_asks(tx)}
+            for x in self.open_owner_todos(tx):
+                row = tx.get("ticket", x["ticket_id"])
+                web = bool(row and row["channels"]) and row["channels"][0].startswith("web:")
+                if now - x["at"] < OWNER_ASK_REMIND_S or x["ticket_id"] in asking or web:
+                    continue
+                a, b = self.todo_options(x)
+                dm = (f"提醒：工单 {x['short']}「{x['title']}」（{x.get('chat') or '未知会话'}）有件事还在等你决定，"
+                      f"已经等了 {int((now - x['at']) // 60)} 分钟：\n{x['text']}\n"
+                      f"回复 1：{a}\n回复 2：{b}\n也可以在后台「待处理」里点。")
+                self.outbox.queue(tx, key=key("owner-todo-remind", x["id"]), ticket_id=None, worker=None,
+                                  channel=f"user:{self.configs.current().owner_open_id}", purpose="attention", text=dm,
+                                  reply_to=None, now=now, limit=len(dm))
 
     def owner_reply(self, tx: Tx, ticket_id: str, text: str, now: float) -> None:
         """林晓在私聊里答复群工单的提问或受阻：她的话作为本人输入送给 worker。"""
@@ -587,7 +623,7 @@ class Tickets:
             self.outbox.queue(tx, key=key("owner-todo", todo["id"]), ticket_id=None, worker=None,
                               channel=f"user:{self.configs.current().owner_open_id}", purpose="attention", text=dm,
                               reply_to=None, now=now, limit=len(dm))
-        self.event(tx, t, "owner_todo", now, "worker", stage="created", chars=len(text), dm=not web,
+        self.event(tx, t, "owner_todo", now, "worker", stage="created", todo=todo["id"], chars=len(text), dm=not web,
                    action=(action or {}).get("type"))
         return todo
 
@@ -610,7 +646,7 @@ class Tickets:
         for x in hit:
             x.update(done_at=now, via=via, choice=choice)
             self.events.log("owner_todo", now, ticket=x["short"], chat=x.get("chat"), actor="owner", stage="done",
-                            via=via, choice=choice + 1, took_s=round(now - x["at"]))
+                            todo=x["id"], via=via, choice=choice + 1, took_s=round(now - x["at"]))
         if hit:
             tx.kv_set("owner-todos", todos)
         for x in hit:
@@ -707,7 +743,8 @@ class Tickets:
             t = self.load(tx, ticket_id)
             if t.state != TicketState.open or trigger_id == t.mandate.trigger_id or not t.owns(trigger_id):
                 return False
-            t = replace(t, inputs=tuple(replace(i, handed_back=True) if i.trigger_id == trigger_id else i
+            # 能交回说明 worker 读过：read 一并记上，和「工单结束时还没读到」的放回区分开
+            t = replace(t, inputs=tuple(replace(i, handed_back=True, read=True) if i.trigger_id == trigger_id else i
                                         for i in t.inputs))
             self.save(tx, t)
             disp = tx.get("disposition", trigger_id) or {"trigger_id": trigger_id}
@@ -745,8 +782,10 @@ class Tickets:
         assignments = t.assignments
         if assignments and assignments[-1].state != AssignmentState.ended:
             assignments = assignments[:-1] + (replace(assignments[-1], state=AssignmentState.ended, ended_at=now),)
+            # 没读到就放回研判的消息已经贴进会话：worker 接着处理也发不出去（token 已失效），直接收尾
+            orphan = any(i.delivered_at is not None for i in returned)
             self.effects.enqueue(tx, "cancel", ticket_id, {"ticket_id": ticket_id, "assignment_id": assignments[-1].id,
-                                                          "graceful": reason != "stopped"},
+                                                          "graceful": reason != "stopped" and not orphan},
                                  now)
         for i in t.inputs:
             if (tx.get("effect", "delivery:" + i.id) or {}).get("payload", {}).get("await_retry"):
@@ -854,6 +893,25 @@ class Tickets:
             if at - recent <= window_s:
                 found.append((recent, t.created_at, t))
         return [t for _, _, t in sorted(found, key=lambda x: (x[0], x[1]), reverse=True)]
+
+    @staticmethod
+    def around(tx: Tx, row: dict, config: Config) -> list[dict]:
+        """这条消息在同一个群或私聊里前后各 AROUND 条（含它自己，标 here）。正文为空的 @、「见上面的图」
+        这类消息，要看的东西在相邻消息里；照 superagent 的做法由读的一方自己来取，程序不按时间合并消息。"""
+        if row.get("source") != "feishu" or not row.get("chat_id"):
+            return []
+        same = """json_extract(value, '$.chat_id')=? AND json_extract(value, '$.source')='feishu'
+            AND json_extract(value, '$.actor_kind')='person' AND json_extract(value, '$.text') IS NOT NULL AND """
+        here = "(SELECT rowid FROM trigger WHERE id=?)"
+        args = (row["chat_id"], row["at"], row["at"], row["id"])
+        before = tx.select("trigger", same + f"(at<? OR (at=? AND rowid<{here}))", args,
+                           order=f"at DESC, rowid DESC LIMIT {AROUND}")
+        after = tx.select("trigger", same + f"(at>? OR (at=? AND rowid>{here}))", args, order=f"at, rowid LIMIT {AROUND}")
+        names = {**(tx.kv_get("feishu-user-names") or {}), **{p.open_id: p.name for p in config.whitelist}}
+        return [{"trigger_id": r["id"], "sender": names.get(r["actor"], r["actor"]),
+                 "time": datetime.fromtimestamp(r["at"]).isoformat(timespec="seconds"),
+                 "message": (r.get("text") or "")[:1000]}
+                | ({"here": True} if r["id"] == row["id"] else {}) for r in (*reversed(before), row, *after)]
 
     @staticmethod
     def group_rounds(tx: Tx, trigger: Trigger, config: Config) -> list[dict]:

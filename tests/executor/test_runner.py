@@ -202,6 +202,29 @@ def test_delivery_retries_until_seen_in_transcript(env):
     assert len(pasted()) == 2
 
 
+def test_message_queued_in_claude_is_neither_read_nor_pasted_again(env):
+    """排在当前动作后面的消息：不算读到（工单此时结束要放回研判），也不因为「没确认」反复重贴。"""
+    t = make_ticket(env)
+    env.ex.run_once(env.clock.now)
+    transcript = env.tmp / "t.jsonl"
+    transcript.write_text("")
+    with env.store.tx() as tx:
+        env.tickets.assignment_update(tx, t.id, transcript=str(transcript))
+    iid = follow_up(env, t)
+    queued = f'{{"type":"queue-operation","operation":"enqueue","content":"[input:{iid}] 补充一下"}}\n'
+    for now in (110.0, 140.0, 170.0, 200.0, 230.0):
+        if now == 140.0:
+            transcript.write_text(queued)
+        env.clock.now = now
+        env.ex.run_once(now)
+    inp = [i for i in load(env, t.id).inputs if i.id == iid][0]
+    assert not inp.read and len([c for c in env.tmux.of("paste") if iid in c[2]]) == 1
+    transcript.write_text(queued + f'{{"attachment":{{"type":"queued_command","prompt":"[input:{iid}] 补充一下"}}}}\n')
+    env.clock.now = 240.0
+    env.ex.run_once(240.0)
+    assert [i for i in load(env, t.id).inputs if i.id == iid][0].read
+
+
 def test_prepare_failure_fails_ticket(env):
     t = make_ticket(env, worker="coding", directory="/not/configured")
     env.ex.run_once(env.clock.now)

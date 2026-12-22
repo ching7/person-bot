@@ -15,6 +15,7 @@
 #   accept    调试接单（服务需在运行）：bin/person-bot accept --thread <话题键> --worker coding [--directory <目录>] [--title 标题]
 #             CLI 按后台「CLI 与模型」里该 worker 类型的配置
 #   review    读事件日志出复盘：bin/person-bot review [--since 7d]（工单量、本人待办响应、能力缺口、本人下场比例等）
+#             后台「统计 → 复盘」按期看同一份数字，并记每条建议的处理结论；周期按北京时间周一 9 点切
 #   help      显示本说明
 #
 # 后台页面：服务运行时浏览器打开 http://127.0.0.1:<端口>/ （只监听本机）

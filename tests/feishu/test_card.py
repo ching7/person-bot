@@ -34,7 +34,9 @@ def test_done_green_folded_with_total_time():
     panel = c["body"]["elements"][0]
     assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
     assert "✅ **3. 已完成**" in text_of(panel) and "🔄" not in text_of(panel)
-    assert c["body"]["elements"][-1] == {"tag": "markdown", "element_id": "answer", "content": "答案"}
+    answer, hr, ask = c["body"]["elements"][-3:]                              # 结果下面是请人评价的一行
+    assert answer == {"tag": "markdown", "element_id": "answer", "content": "答案"}
+    assert hr == {"tag": "hr"} and ask["element_id"] == "feedback"
 
 
 def test_failed_red_and_closed_grey():

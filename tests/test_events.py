@@ -174,3 +174,18 @@ def test_finish_owner_todo_by_label_and_single_default(env):
         assert env.tickets.open_owner_todos(tx) == []
     done = [r for r in env.events.read(0) if r["event"] == "owner_todo" and r["data"]["stage"] == "done"]
     assert [(r["ticket"], r["data"]["took_s"], r["data"]["choice"]) for r in done] == [("T-0002", 10, 2), ("T-0001", 60, 1)]
+
+
+def test_two_todos_on_one_ticket_pair_by_id_in_the_review(env):
+    """T-0045：同一张工单先后留了两条待办，只处理了后一条。复盘按待办 id 配对，剩下的正是没处理的那条。"""
+    from person_bot import review
+    t = accepted_ticket(env, actor=COLLEAGUE, now=10.0)
+    env.tickets.report(t.id, Report(ReportState.blocked, "文件被拦", 20.0, owner_todo="事一"), 20.0)
+    env.tickets.report(t.id, Report(ReportState.blocked, "确认后仍被拦", 30.0, owner_todo="事二"), 30.0)
+    with env.store.tx() as tx:
+        first, second = env.tickets.open_owner_todos(tx)
+        env.tickets.finish_owner_todo(tx, 40.0, "web", todo_id=second["id"])
+    rows = [r["data"] for r in env.events.read(0) if r["event"] == "owner_todo"]
+    assert [(d["stage"], d["todo"]) for d in rows] == [("created", first["id"]), ("created", second["id"]),
+                                                       ("done", second["id"])]
+    assert [e["data"]["todo"] for e in review._open_todos(env.events.read(0))] == [first["id"]]

@@ -733,25 +733,74 @@ if (typeof window !== "undefined" && window.Vue) (function () {
 
   // ---- 统计 ----
   const STAT_GROUPS = [["by_worker", "按 worker 类型", "worker 类型"], ["by_cli", "按 CLI", "CLI"], ["by_person", "按人", "发起人"], ["by_directory", "按目录", "目录"]];
-  const Stats = {
-    components: { Pager, Icon, Empty, Skeleton },
+  // 复盘：统计页的第二个视图。数字每次从事件日志重算，记下来的只有本人对每条建议的结论
+  const Reviews = {
+    components: { Icon, Empty, Skeleton },
+    emits: ["go"],
     setup() {
-      const days = ref(7), data = ref(null), group = ref("by_worker");
+      const data = ref(null), period = ref(""), saving = ref("");
+      const load = async () => { data.value = await api("reviews", { period: period.value }); period.value = data.value.period; };
+      onMounted(load);
+      async function decide(item) {
+        saving.value = item.key;
+        try { await act("review-item", { key: item.key, state: item.state, note: item.note }, "已记下"); await load(); }
+        finally { saving.value = ""; }
+      }
+      const day = (t) => new Date(t * 1000).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit" });
+      return { data, period, saving, load, decide, day, fmtDur, fmtPct };
+    },
+    template: `
+<template v-if="data">
+  <div class="review-bar"><el-select v-model="period" size="small" class="review-period" aria-label="复盘周期" @change="load">
+    <el-option v-for="p in data.periods" :key="p.id" :value="p.id" :label="p.label"/></el-select>
+    <span class="muted">每周一 9 点（北京时间）切一期，周报私聊发给你的就是上一期</span></div>
+  <div class="grid4">
+    <div class="card pad kpi-card"><div class="l">工单 完成 / 总数</div><div class="n">{{ data.summary.completed }} <span class="n-sep">/</span> {{ data.summary.tickets }}</div></div>
+    <div class="card pad kpi-card"><div class="l">开单到结束 / worker 干活</div><div class="n">{{ fmtDur(data.summary.avg_duration_s) }} <span class="n-sep">/</span> {{ fmtDur(data.summary.work_avg_s) }}</div></div>
+    <div class="card pad kpi-card"><div class="l">本人主动下场 / 结果后被追问</div><div class="n">{{ fmtPct(data.summary.step_in_rate) }} <span class="n-sep">/</span> {{ fmtPct(data.summary.followup_rate) }}</div></div>
+    <div class="card pad kpi-card"><div class="l">点赞 / 点踩（{{ data.summary.feedback_tickets }} 张工单有反馈）</div><div class="n">{{ data.summary.votes_up }} <span class="n-sep">/</span> {{ data.summary.votes_down }}</div></div>
+  </div>
+  <section class="card pad review-card"><h3>建议与处理结论</h3>
+    <p class="desc">标了「已修」的，以后只看标记之后有没有再出现；标了「不做」的不再提。</p>
+    <div v-for="x in data.summary.items" :key="x.key" class="review-item" :class="{off: !x.raised}">
+      <div class="t">{{ x.text }}<span v-if="x.decided_at" class="muted">　{{ day(x.decided_at) }} 记</span></div>
+      <el-select v-model="x.state" size="small" :aria-label="x.text + ' 的处理结论'"><el-option v-for="(label, k) in data.states" :key="k" :value="k" :label="label"/></el-select>
+      <el-input v-model="x.note" size="small" maxlength="200" placeholder="备注：怎么修的，或为什么不做" @keyup.enter="decide(x)"/>
+      <el-button size="small" :loading="saving === x.key" @click="decide(x)">记下</el-button>
+    </div>
+    <Empty v-if="!data.summary.items.length" text="这一期没有达到阈值的项" icon="chart"/>
+  </section>
+  <section v-if="data.summary.todo_open.length" class="card pad review-card"><h3>本人待办还没处理 <a @click="$emit('go','home')">待处理<Icon name="chevron" :size="12"/></a></h3>
+    <div v-for="([ticket, chat, age], i) in data.summary.todo_open" :key="i" class="review-todo">{{ ticket }}（{{ chat }}），已等 {{ fmtDur(age) }}</div>
+  </section>
+  <section class="card pad review-card"><h3>周报全文</h3><pre class="review-text">{{ data.text }}</pre></section>
+</template>
+<Skeleton v-else/>`,
+  };
+
+  const Stats = {
+    components: { Pager, Icon, Empty, Skeleton, Reviews },
+    emits: ["go"],
+    setup() {
+      const days = ref(7), data = ref(null), group = ref("by_worker"), view = ref("stats");
       const load = async () => { data.value = await api("stats", { days: days.value }); };
       watch(days, load); onMounted(load);
       const max = computed(() => Math.max(1, ...(data.value ? data.value.daily.map((d) => d.tickets) : [1])));
       const list = useLocalPage(() => (data.value ? data.value[group.value] : []));
       watch(group, () => list.turn(1, list.pg.size));
       const { box, height } = useFillHeight(computed(() => [data.value, group.value]));
-      return { days, data, group, max, list, box, height, STAT_GROUPS, fmtDur, fmtPct, WORKER };
+      return { days, data, group, view, max, list, box, height, STAT_GROUPS, fmtDur, fmtPct, WORKER };
     },
     template: `
-<div class="page stats-page"><div class="pagehead"><p class="sub">按结束时间统计；成功＝已完成或 PR 已合并</p>
-  <div class="page-actions" role="toolbar" aria-label="统计操作">
+<div class="page stats-page"><div class="pagehead"><div class="view-switch">
+    <el-radio-group v-model="view" size="small" aria-label="统计视图"><el-radio-button value="stats">数据</el-radio-button><el-radio-button value="review">复盘</el-radio-button></el-radio-group>
+    <p class="sub">{{ view === 'stats' ? '按结束时间统计；成功＝已完成或 PR 已合并' : '数字从事件日志重算；记下来的只有你对每条建议的结论' }}</p></div>
+  <div v-if="view === 'stats'" class="page-actions" role="toolbar" aria-label="统计操作">
     <el-radio-group v-model="days" size="small"><el-radio-button :value="7">7 天</el-radio-button><el-radio-button :value="30">30 天</el-radio-button><el-radio-button :value="90">90 天</el-radio-button></el-radio-group>
     <el-button size="small" tag="a" :href="'/api/stats.csv?days=' + days" download="person-bot-stats.csv"><Icon name="download" :size="14"/>导出 CSV</el-button>
   </div></div>
-  <template v-if="data">
+  <Reviews v-if="view === 'review'" @go="(p) => $emit('go', p)"/>
+  <template v-else-if="data">
   <div class="grid4">
     <div class="card pad kpi-card"><div class="l">工单</div><div class="n">{{ data.kpi.tickets }}</div></div>
     <div class="card pad kpi-card"><div class="l">成功率</div><div class="n">{{ fmtPct(data.kpi.success_rate) }}</div></div>
@@ -1949,7 +1998,7 @@ if (typeof window !== "undefined" && window.Vue) (function () {
       <Playground v-else-if="page === 'playground'"/>
       <Tickets v-else-if="page === 'tickets'"/>
       <Conversations v-else-if="page === 'conversations'"/>
-      <Stats v-else-if="page === 'stats'"/>
+      <Stats v-else-if="page === 'stats'" @go="go"/>
       <Config v-else-if="page === 'config'" :tab="tab" :focus="sub" @tab="(t) => go('config/' + t)"/>
     </main>
   </div>

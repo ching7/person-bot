@@ -1,5 +1,7 @@
+import json
 from types import SimpleNamespace
 
+import lark_oapi as lark
 import pytest
 from tests.feishu.fixtures import EV_AT_BOT, EV_BOT_ADDED, EV_BOT_SELF, EV_REPLY_IN_THREAD
 
@@ -115,3 +117,38 @@ def test_main_exits_3_when_port_busy(monkeypatch, tmp_path):
         for h in list(logging.getLogger().handlers):
             logging.getLogger().removeHandler(h)
             h.close()
+
+
+def _frame(kind, payload):
+    from lark_oapi.ws.pb.pbbp2_pb2 import Frame
+    frame = Frame(SeqID=1, LogID=1, service=1, method=1)
+    for k, v in (("type", kind), ("message_id", "m1"), ("trace_id", "t1"), ("sum", "1"), ("seq", "0")):
+        h = frame.headers.add()
+        h.key, h.value = k, v
+    frame.payload = json.dumps(payload).encode()
+    return frame
+
+
+def test_card_callback_frames_leave_a_trace(caplog):
+    """对方说「点了报超时」时，靠这几行分清：没推过来、推来的是 SDK 直接丢弃的帧、还是到了但处理慢了。"""
+    import asyncio
+    import time
+    from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTriggerResponse
+    from person_bot.feishu.live import _Client
+    sent = []
+
+    async def write(data):
+        sent.append(data)
+    handler = (lark.EventDispatcherHandler.builder("", "")
+               .register_p2_card_action_trigger(lambda d: P2CardActionTriggerResponse({"toast": {"content": "ok"}})).build())
+    client = _Client("cli_x", "secret", event_handler=handler)
+    client._write_message = write
+    click = {"schema": "2.0", "header": {"event_type": "card.action.trigger", "create_time": str(int((time.time() - 2) * 1e6))},
+             "event": {"action": {"value": {"vote": "up"}}}}
+    with caplog.at_level("INFO", logger="person_bot.feishu.frame"):
+        asyncio.run(client._handle_data_frame(_frame("event", click)))
+        asyncio.run(client._handle_data_frame(_frame("card", {"open_id": "ou_1", "action": {"value": {"vote": "up"}}})))
+    assert len(sent) == 1                                                    # event 帧照常应答；card 帧 SDK 不应答
+    assert "卡片回调帧 message_id=m1 trace_id=t1 飞书生成后 2." in caplog.text and "毫秒" in caplog.text
+    assert "SDK 不处理的 card 帧 message_id=m1 trace_id=t1" in caplog.text and '"vote": "up"' in caplog.text
+

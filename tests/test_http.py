@@ -122,6 +122,20 @@ def test_turn_end_without_report_records_waiting(env):
     assert t.assignments[-1].turn_ended_at == 150.0 and t.assignments[-1].transcript == str(tr)
 
 
+def test_turn_that_ends_the_ticket_is_still_logged_once(env):
+    """汇报 ready 时工单就结束了，Stop 钩子随后才到：这一轮也要进事件日志，复盘才算得出 worker 干了多久。"""
+    from person_bot.events import Events
+    env.tickets.events = Events(env.tmp / "ev")
+    t = running(env)
+    post(env, "/pb/report", {"state": "ready", "summary": "查完了"}, token="tok-1")
+    assert load(env, t.id).state == "ended"
+    env.clock.now = 150.0
+    for _ in range(2):  # 钩子重复到达只记一次
+        post(env, "/hook/claude-stop", {"token": "tok-1", "payload": {"session_id": "sid-1"}})
+    turns = [r["data"] for r in env.tickets.events.read(0) if r["event"] == "turn"]
+    assert turns == [{"duration_s": 50, "cli": "claude", "pool": "auto"}]
+
+
 def test_turn_end_after_report_adds_nothing(env):
     t = running(env)
     post(env, "/pb/report", {"state": "progress", "summary": "进行中"}, token="tok-1")

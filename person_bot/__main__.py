@@ -189,6 +189,7 @@ def build(state: Path, port: int, creds: tuple[str, str]) -> SimpleNamespace:
                       cards=app.cards)
     app.files = FileDelivery(app.store, app.tickets, app.api, Archive(state), outbox=app.outbox)
     app.pbapi.files = app.files
+    app.pbapi.attachments = app.executor.attachments
     app.hooks = Hooks(app.store, app.tickets, screen=lambda s: tmux.capture(s, 200), router=app.router)
     app.pr_poller = PrPoller(app.store, app.configs, app.intake, app.tickets, app.outbox, app.gitee_api)
     app.sources: list[Source] = [HistoryPoller(app.store, app.configs, app.intake, app.api), app.pr_poller]
@@ -263,8 +264,9 @@ def serve(state: Path, port: int = 8787) -> None:
     every(app.group_reconciler.interval_s, "groups", app.group_reconciler.run_once)  # 启动即对账一次，之后每小时
     every(3600, "user-names", lambda now: fill_user_names(app.store, app.api, now))
     every(60, "owner-asks", app.tickets.remind_owner_asks)   # 私聊问过本人半小时没答复：再私聊提醒一次
+    every(60, "owner-todos", app.tickets.remind_owner_todos)  # 留给本人的待办同样只提醒一次
     every(3, "file-release", app.files.run_once)   # 本人放行的文件：上传云文档并把链接发到原话题
-    every(600, "review", lambda now: weekly_review(app, now))   # 每周一 9 点后把复盘私聊给本人
+    every(600, "review", lambda now: weekly_review(app, now))   # 每周一 9 点（北京时间）后把复盘私聊给本人
     every(86400, "purge", app.intake.purge_text)
     every(86400, "purge-attachments", lambda now: purge_attachments(state / "attachments", now))  # 附件同正文，7 天后删
 
@@ -306,16 +308,18 @@ def accept(port: int, body: dict) -> int:
 
 
 def weekly_review(app: SimpleNamespace, now: float) -> bool:
-    """每周一次：把过去 7 天的复盘私聊给本人。发没发过记在 kv 里，重启不重复发。"""
+    """每周一次：把截至本周一 9 点（北京时间）的 7 天复盘私聊给本人，与后台「统计 → 复盘」里那一期是同一段。
+    发没发过记在 kv 里，重启不重复发。"""
     with app.store.tx() as tx:
         if not review.weekly_due(now, tx.kv_get("review-week")):
             return False
-        since = now - 7 * 86400
-        text = review.render(review.summarize(app.events.read(since, now), now), since, now)
-        app.outbox.queue(tx, key=f"review:{review.week_id(now)}", ticket_id=None, worker=None,
+        until = review.week_start(now)
+        since, week = until - 7 * 86400, review.week_id(until)
+        text = review.render(review.build(app.events.read(0), since, until, now), since, until)
+        app.outbox.queue(tx, key=f"review:{week}", ticket_id=None, worker=None,
                          channel=f"user:{app.configs.current().owner_open_id}", purpose="notice", text=text,
                          reply_to=None, now=now, limit=len(text))
-        tx.kv_set("review-week", review.week_id(now))
+        tx.kv_set("review-week", week)
     return True
 
 
@@ -339,7 +343,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "review":
         now = time.time()
         since = now - review.parse_since(args.since)
-        print(review.render(review.summarize(Events(args.state).read(since, now), now), since, now))
+        print(review.render(review.build(Events(args.state).read(0), since, now, now), since, now))
         return
     if args.cmd == "serve":
         serve(args.state, args.port)

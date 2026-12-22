@@ -139,6 +139,7 @@ def test_sensitive_file_is_held_and_owner_is_asked_with_two_options(env, content
     (env.work / "db.env").write_text(content)
     code, out = env.files.deliver(env.ticket, {"path": "db.env"}, 5.0)
     assert code == 202 and out["held"] is True and "不要重试" in out["note"]
+    assert [(d["sent"], d["name"]) for d in file_events(env)] == [(False, "db.env")]   # 带文件名，复盘按文件去重
     assert env.archive.put_calls == [] and env.api.sent == [] and links(env) == []
     dm = owner_dms(env)
     assert len(dm) == 1 and "回复 1：放行，发给对方" in dm[0]["text"] and "回复 2：不发" in dm[0]["text"]

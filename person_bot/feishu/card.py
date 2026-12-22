@@ -15,6 +15,24 @@ DISMISS_TEXT = {
 MAX_STEPS = 8
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "dsh": "DSH"}
 COLORS = {"running": "blue", "waiting": "blue", "done": "green", "failed": "red", "closed": "grey"}
+# 点赞、点踩：已完成卡片底部左边一句问话，右边两个按钮。按钮上的话固定，图标和问句成套轮换：按卡片取一套，
+# 同一张卡片每次渲染都一样。一张卡片只收一票，记上后按钮换成 VOTE_DONE：这是累计收到的第几个赞（或踩）。
+# 点完给本人的提示随机挑一句。
+VOTES = ("up", "down")
+VOTE_STYLES = (
+    {"ask": "🎯 这次干得怎么样？给个评价呗", "up": "🙌 帮大忙了", "down": "🫠 没啥用"},
+    {"ask": "📮 活儿交了，各位老板打个分？", "up": "🚀 帮大忙了", "down": "🧊 没啥用"},
+    {"ask": "🎲 这个回答值几分？点一下不要钱", "up": "🏆 帮大忙了", "down": "🥀 没啥用"},
+    {"ask": "🧐 靠不靠谱，你说了算", "up": "💯 帮大忙了", "down": "💤 没啥用"},
+    {"ask": "🍵 看完了？顺手给个评价", "up": "🌟 帮大忙了", "down": "🌧️ 没啥用"},
+)
+VOTE_DONE = {"up": "🎉 第 {n} 个赞到手，谢谢捧场", "down": "🫠 第 {n} 个踩收下了，记小本本上了"}
+VOTE_TAKEN = "🙏 这张卡片已经评价过了"
+VOTE_REDO = "引用这条消息说说哪里不行（群里记得 @我），我回炉重做 🔧"
+VOTE_TOAST = {"up": ("😎 收到，这就去找老板邀功", "🥳 谢谢夸奖，今天这班没白上", "📁 好评已存档，年终总结就靠它了",
+                     "🫡 得令，继续保持"),
+              "down": tuple(f"{x}。{VOTE_REDO}" for x in ("💔 扎心了，但我记下了", "🫠 行吧，这锅我背", "🧱 收到差评，正在面壁",
+                                                          "📝 记小本本上了"))}
 
 
 def _clock(seconds: float) -> str:
@@ -65,6 +83,22 @@ def steps_text(row: dict) -> str:
     return "\n\n".join(blocks)
 
 
+def feedback_row(row: dict) -> dict:
+    """已完成卡片底部的一行：左边一句问话，右边点赞、点踩。一张卡片只收一票：有人点过，按钮就换成一句话，
+    说这是累计收到的第几个赞（或踩）；不写是谁点的。"""
+    if row.get("votes"):
+        done = VOTE_DONE[next(iter(row["votes"].values()))].format(n=row.get("vote_no") or 1)
+        return {"tag": "markdown", "element_id": "feedback", "content": f"<font color='grey'>{done}</font>"}
+    style = VOTE_STYLES[sum(row["trigger_id"].encode()) % len(VOTE_STYLES)]
+    button = lambda vote: {"tag": "column", "width": "auto", "vertical_align": "center", "elements": [{
+        "tag": "button", "type": "default", "size": "small", "text": {"tag": "plain_text", "content": style[vote]},
+        "behaviors": [{"type": "callback", "value": {"vote": vote, "card": row["trigger_id"]}}]}]}
+    return {"tag": "column_set", "element_id": "feedback", "flex_mode": "none", "horizontal_spacing": "8px", "columns": [
+        {"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
+         "elements": [{"tag": "markdown", "content": f"<font color='grey'>{style['ask']}</font>"}]},
+        button("up"), button("down")]}
+
+
 def render(row: dict, now: float) -> dict:
     steps = {"tag": "markdown", "element_id": "steps", "content": steps_text(row)}
     if row["phase"] == "done":
@@ -87,6 +121,8 @@ def render(row: dict, now: float) -> dict:
     agent = AGENT_LABELS.get(row.get("agent"))
     if agent and row["phase"] in ("done", "failed"):
         elements.append({"tag": "markdown", "element_id": "agent", "content": f"🤖 **输出 Agent：{agent}**"})
+    if row["phase"] == "done":
+        elements += [{"tag": "hr"}, feedback_row(row)]
     return {"schema": "2.0", "config": {"update_multi": True, "streaming_mode": False},
             "header": {"template": COLORS[row["phase"]], "title": {"tag": "plain_text", "content": _title(row, now)}},
             "body": {"elements": elements}}

@@ -85,3 +85,9 @@ class ClaudeAdapter(CliAdapter):
     def received(self, ids, prefix, *, screen, transcript, started_at, session_id) -> set[str]:
         text = read_texts([Path(transcript)] if transcript else [])  # 回调里报来的会话记录
         return {i for i in ids if f"[{prefix}:{i}]" in text}
+
+    def taken(self, ids, prefix, *, transcript) -> set[str]:
+        # 回合进行中粘贴的消息先记一条 queue-operation，等当前这次工具调用结束才交给模型：排队的不算读到
+        lines = [l for l in read_texts([Path(transcript)] if transcript else []).splitlines()
+                 if '"type":"queue-operation"' not in l]
+        return {i for i in ids if any(f"[{prefix}:{i}]" in l for l in lines)}

@@ -1,7 +1,9 @@
+import dataclasses
+
 from person_bot.config import Config, Directory, Person
 from person_bot.evals import Batch
 from person_bot.ids import key
-from person_bot.model import ActorKind, Addressed, Attention, Report, ReportState, Trigger
+from person_bot.model import ActorKind, Addressed, Attention, Input, Report, ReportState, TicketState, Trigger
 from person_bot.router.cards import candidate_card, follow_up_card, policy_card, report_card
 from tests.executor.test_workdir import ticket
 
@@ -32,6 +34,25 @@ def test_candidate_card_truncates_long_text():
 def test_candidate_card_lists_existing_tickets():
     card = candidate_card(Batch("ev1", "th", (), 1, 1.0), [], [ticket()], CFG)
     assert "T-0001" in card and "t" in card
+
+
+def test_candidate_card_points_at_neighbours_of_an_empty_mention():
+    """只 @ 了人、没有正文：提示 router 先看前后消息（T-0055 前一条就这样被忽略了）。"""
+    empty, normal = trig("om_e", text="@林晓的数字分身 "), trig("om_n")
+    with_file = dataclasses.replace(trig("om_f", text="@林晓的数字分身 "), meta={"attachments": [{"kind": "image"}]})
+    hint = lambda t: f"pb read {t.id} --around" in candidate_card(Batch("ev1", "th", (t.id,), 1, 1.0), [t], [], CFG)  # noqa: E731
+    assert hint(empty) and not hint(normal) and not hint(with_file)
+
+
+def test_candidate_card_says_when_a_ticket_ended_before_its_worker_read_the_message():
+    t = trig("om_late", text="具体的报错可以参考这个")
+    unread = Input(key("input", "k", "trigger", t.id), "trigger", t.id, None, 2.0, handed_back=True, owned=True)
+    ended = dataclasses.replace(ticket(), inputs=(unread,), state=TicketState.ended)
+    card = lambda x: candidate_card(Batch("ev1", "th", (t.id,), 1, 1.0), [t], [x], CFG)  # noqa: E731
+    assert "worker 还没读到" in card(ended) and "attach" in card(ended)
+    # worker 自己交回的（读过）、工单还开着的，都不是这种情况：不提示挂回去
+    handed_back = dataclasses.replace(ended, inputs=(dataclasses.replace(unread, read=True),))
+    assert "worker 还没读到" not in card(handed_back) and "worker 还没读到" not in card(ticket())
 
 
 def test_follow_up_card():

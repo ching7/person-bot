@@ -138,3 +138,24 @@ def test_health_snapshot_reports_router_busy_and_evaluating(tmp_path):
         assert snap["router_busy"] is True and snap["evaluating"] == 0
     finally:
         app.store.close()
+
+
+def test_weekly_review_goes_out_after_monday_9_beijing_for_the_week_before(tmp_path):
+    """本机时区不管是什么，都按北京时间周一 9 点切：发的是截至这个时刻的 7 天，同一周不重复发。"""
+    from datetime import datetime
+    from person_bot import review
+    from person_bot.__main__ import weekly_review
+    bj = lambda day, hour: datetime(2026, 12, day, hour, tzinfo=review.BEIJING).timestamp()
+    app = build(tmp_path / "state", 18994, ("cli_x", "secret"))
+    try:
+        app.events.log("ticket_end", bj(17, 13), ticket="T-0053", chat="某群", reason="completed", duration_s=60)
+        app.events.log("ticket_end", bj(21, 10), ticket="T-0055", chat="某群", reason="completed", duration_s=60)  # 下一期的
+        with app.store.tx() as tx:
+            tx.kv_set("review-week", "2026-W51")
+        assert weekly_review(app, bj(21, 8)) is False
+        assert weekly_review(app, bj(21, 11)) is True and weekly_review(app, bj(22, 11)) is False
+        with app.store.tx() as tx:
+            row = tx.get("outbox", "review:2026-W52")
+        assert "（12-14 至 12-21，北京时间）" in row["text"] and "工单 1 张" in row["text"]
+    finally:
+        app.store.close()

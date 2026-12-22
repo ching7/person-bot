@@ -24,6 +24,7 @@ from .router.cards import policy_card
 from .router.session import router_prompt
 from .store import Store, set_paused
 from .repair import AlreadyDecided
+from . import review
 from .tickets import AlreadyResolved
 
 log = logging.getLogger(__name__)
@@ -329,7 +330,7 @@ class Admin:
         days = int(q.get("days") or 7) if str(q.get("days") or "7").isdigit() else 7
         pages = {"home": lambda: v.home(), "tickets": lambda: v.tickets_page(q), "conversations": lambda: v.conversations(q),
                  "queue": lambda: v.queue(), "stats": lambda: v.stats(days), "stats.csv": lambda: v.stats_csv(days),
-                 "config": lambda: v.config()}
+                 "config": lambda: v.config(), "reviews": lambda: v.reviews(q.get("period"))}
         if name not in pages:
             return 404, {"error": f"未知页面 {name}"}
         return 200, pages[name]()
@@ -458,6 +459,14 @@ class Admin:
                     hit = self.tickets.finish_owner_todo(tx, now, "web", todo_id=body["todo_id"],
                                                          choice=1 if body.get("choice") else 0)
                 return (200, {"ok": True}) if hit else (404, {"error": "这条待办已经处理过了"})
+            if name == "review-item":  # 统计页「复盘」：记本人对一条建议的结论，只进事件日志
+                k, state, note = str(body.get("key") or ""), body.get("state"), str(body.get("note") or "").strip()
+                if not review.ITEM_KEY.fullmatch(k) or state not in review.STATES:
+                    return 400, {"error": "没有这条建议，或结论不在可选项里"}
+                if len(note) > review.NOTE_LIMIT:
+                    return 400, {"error": f"备注最多 {review.NOTE_LIMIT} 字"}
+                self.tickets.events.log("review_item", now, actor="owner", key=k, state=state, note=note or None)
+                return 200, {"ok": True}
             if name == "outbox-drop":
                 self.outbox.gone(body["key"], "后台手动丢弃", now)
                 return 200, {"ok": True}

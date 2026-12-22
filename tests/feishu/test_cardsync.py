@@ -302,7 +302,7 @@ def test_final_card_agent_comes_from_ticket_not_model(env):
     finish(env)
     env.sync.run_once(6.0)
     card = env.api.calls[0][1]
-    assert card["body"]["elements"][-1]["content"] == "🤖 **输出 Agent：Codex**"
+    assert card["body"]["elements"][-3]["content"] == "🤖 **输出 Agent：Codex**"
     assert "private-model" not in str(card)
 
 

@@ -168,7 +168,7 @@ class FileDelivery:
                 self.tickets.add_owner_todo(
                     tx, self.tickets.load(tx, t.id), f"要发给{who}的文件 {path.name} 被拦下：{reason}。是否放行？", now,
                     options=RELEASE_OPTIONS, action={"type": "file", "path": str(path), "name": path.name})
-                self.tickets.event(tx, t, "file", now, "worker", sent=False, held=reason[:40])
+                self.tickets.event(tx, t, "file", now, "worker", sent=False, name=path.name, held=reason[:40])
             return 202, {"ok": True, "held": True, "note": HELD_NOTE}
         return self._publish(t, path, now, "worker")
 

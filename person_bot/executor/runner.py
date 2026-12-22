@@ -507,18 +507,23 @@ class Executor:
                                                 screen=lambda: self.tmux.capture(a.session, 400),
                                                 transcript=a.transcript, started_at=a.started_at,
                                                 session_id=a.cli_session)
-            seen = [i.id for i in pending if i.id in got]
-            if seen:
-                with self.store.tx() as tx:
+            adapter = self._adapter(a.cli)
+            seen = sorted(adapter.taken(sorted(got), "input", transcript=a.transcript)) if got else []
+            with self.store.tx() as tx:
+                if seen:
                     self.tickets.mark_read(tx, t.id, seen, now)
-                    for iid in seen:
-                        self.effects.remove(tx, "delivery", iid)
+                for iid in seen:
+                    self.effects.remove(tx, "delivery", iid)
+                for iid in got - set(seen):  # 已进 CLI、还排在当前动作后面：不算读到，也不用重投
+                    self.tickets.mark_delivered(tx, t.id, iid, now)
 
     # ---- 收尾（工单结束或人工停止）----
     def _cancel(self, e: Effect, now: float) -> None:
         t = self._load(e.payload["ticket_id"])
         a = t.assignments[-1] if t.assignments else None
         if a and e.payload.get("assignment_id", a.id) != a.id:
+            with self.store.tx() as tx:  # 收尾途中工单被恢复：计时作废，免得下次收尾直接强杀
+                tx.kv_set(f"cancel-at:{t.id}", None)
             self.effects.done(e)
             return
         done = a is None or not self.tmux.has(a.session) or not self.tmux.pane_alive(a.session)

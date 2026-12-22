@@ -247,3 +247,42 @@ def test_failed_and_cardless_results_still_go_through_the_router(env):
         tx.db.execute("delete from card where id=?", (b.mandate.trigger_id,))
     env.tickets.report(b.id, Report(ReportState.ready, "好了", 11.0), 11.0)
     assert len(relayed(env)) == 2                                             # 没有卡片：照旧由 router 发文本
+
+
+# ---- 留给本人的待办：半小时没处理同样只私聊提醒一次 ----
+def test_unhandled_owner_todo_is_reminded_once(env):
+    t = accept(env, chat_type="p2p")
+    env.tickets.report(t.id, Report(ReportState.ready, "脚本改好了", 10.0, owner_todo="确认是否对外发布"), 10.0)
+    todo = lambda: [r for r in outbox(env, DM) if "确认是否对外发布" in r["text"]]
+    env.tickets.remind_owner_todos(10.0 + 1799)
+    assert len(todo()) == 1                                        # 还没到半小时：只有最初那条
+    env.tickets.remind_owner_todos(10.0 + 1801)
+    env.tickets.remind_owner_todos(10.0 + 86400)                   # 只提醒一次
+    rows = todo()
+    assert len(rows) == 2 and "已经等了 30 分钟" in rows[1]["text"] and short(t.id, t.seq) in rows[1]["text"]
+    assert "回复 1：已处理" in rows[1]["text"]
+
+
+def test_handled_todo_is_not_reminded(env):
+    t = accept(env, chat_type="p2p")
+    env.tickets.report(t.id, Report(ReportState.ready, "脚本改好了", 10.0, owner_todo="确认是否对外发布"), 10.0)
+    with env.store.tx() as tx:
+        env.tickets.finish_owner_todo(tx, 20.0, "web")
+    env.tickets.remind_owner_todos(10.0 + 3600)
+    assert not any("还在等你决定" in r["text"] for r in outbox(env))
+
+
+def test_ticket_already_asking_the_owner_gets_one_reminder_not_two(env):
+    """群工单受阻并留了待办：受阻那条提醒已经在说这张工单，待办不再另发；她答复之后待办还在的，再提醒。"""
+    t = accept(env)
+    env.tickets.report(t.id, Report(ReportState.blocked, "登不上测试环境", 10.0, recommend="用 29.49 复现",
+                                    owner_todo="给测试环境开账号"), 10.0)
+    remind = lambda: [r["text"][:2] + ("答复" if "等你答复" in r["text"] else "决定") for r in outbox(env)
+                      if r["text"].startswith("提醒")]
+    env.tickets.remind_owner_asks(10.0 + 1801)
+    env.tickets.remind_owner_todos(10.0 + 1801)
+    assert remind() == ["提醒答复"]
+    with env.store.tx() as tx:
+        env.tickets.owner_reply(tx, t.id, "按推荐", 10.0 + 1900)
+    env.tickets.remind_owner_todos(10.0 + 2000)
+    assert remind() == ["提醒答复", "提醒决定"]

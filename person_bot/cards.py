@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .effects import Effects
-from .feishu.card import AGENT_LABELS, CLOSE_TEXT, CLOSED_DEFAULT, DISMISS_TEXT
+from .feishu.card import AGENT_LABELS, CLOSE_TEXT, CLOSED_DEFAULT, DISMISS_TEXT, VOTES
 from .ids import key
 from .model import Trigger
 from .outbox import LIMITS, Outbox
@@ -44,8 +44,10 @@ class Cards:
         return sorted(tx.select("card", "ticket=?", (ticket_id,)), key=lambda r: r["started_at"])
 
     def _latest_open(self, tx: Tx, ticket_id: str) -> dict | None:
+        """没指明消息的进度和结果写在哪张卡片：worker 已经在上面写过东西（确认、步骤或正文）的最近一张；
+        刚到还没接手的消息不抢。"""
         rows = [r for r in self._of_ticket(tx, ticket_id) if r["phase"] in OPEN]
-        return rows[-1] if rows else None
+        return ([r for r in rows if r["ack"] or r["steps"] or r.get("answer")] or rows or [None])[-1]
 
     # ---- 状态变化 ----
     def open(self, tx: Tx, *, trigger: Trigger, ticket_id: str, worker: str, ack: str, now: float) -> bool:
@@ -63,9 +65,12 @@ class Cards:
             self._changed(tx, row, now)
             return True
         if row is not None:
-            if row["ack"] or not ack:
+            if row["phase"] == "closed":  # 工单结束时随手收掉的卡片，消息又回到本工单：接着用
+                row.update(phase="running", note=None, ended_at=None, ack=row["ack"] or ack)
+            elif row["ack"] or not ack:
                 return False
-            row["ack"] = ack
+            else:
+                row["ack"] = ack
             self._changed(tx, row, now)
             return True
         self._changed(tx, self._new(trigger, ticket_id, worker, ack, now), now)
@@ -156,7 +161,7 @@ class Cards:
         if key is not None and key in row.get("keys", []):
             return False
         row.update(phase="done" if ok else "failed", answer=text if ok else row["answer"],
-                   note=None if ok else text, ended_at=now, streamed_rev=None,
+                   note=None if ok else text, ended_at=now, streamed_rev=None, votes={},  # 新结果，旧票不沿用
                    keys=row.get("keys", []) + ([key] if key else []))
         if row["fallback"]:
             row["rev"] += 1  # 没给 key 时纯文本的去重键带 rev：同一卡片的第二次结果不能被当成重复
@@ -169,6 +174,25 @@ class Cards:
                 if other["trigger_id"] != row["trigger_id"] and other["phase"] in OPEN:
                     other.update(phase="closed", note=CLOSED_DEFAULT, ended_at=now)
                     self._changed(tx, other, now)
+        return True
+
+    # ---- 点赞、点踩 ----
+    def vote(self, tx: Tx, trigger_id: str, open_id: str, vote: str, now: float,
+             message_id: str | None = None) -> bool:
+        """一张卡片只收一票，先点的算；记上后刷新卡片，把按钮换成「第几个赞（或踩）」。返回这一票记没记上：
+        已经有人评价过、不是已完成的卡片，都不记。message_id 是被点的那条消息：卡片被转发到别处后，转发件上的点击不算。"""
+        row = self.get(tx, trigger_id)
+        if row is None or row["phase"] != "done" or vote not in VOTES or not open_id or row.get("votes"):
+            return False
+        if message_id and row["message_id"] and message_id != row["message_id"]:
+            return False
+        # 第几个：所有卡片上现有的同类票数加一。点的时候定下来，之后重新渲染不变
+        row["vote_no"] = sum(vote in (r.get("votes") or {}).values() for r in tx.select("card")) + 1
+        row["votes"] = {open_id: vote}
+        row["rev"] += 1  # 投票不算对话里的新内容，不动 updated_at
+        self.put(tx, row)
+        if not row["fallback"] and not row["channel"].startswith("web:"):
+            self.effects.enqueue(tx, "card", row["trigger_id"], {"trigger_id": row["trigger_id"]}, now)
         return True
 
     def close(self, tx: Tx, *, reason: str, now: float, ticket_id: str | None = None,

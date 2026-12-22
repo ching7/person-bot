@@ -428,3 +428,33 @@ def test_failed_manual_accept_does_not_strand_the_batch(env):
     assert env.admin.accept({"thread": t.threads[0], "directory": "/not-allowed"})[0] == 400
     assert not env.evals.outstanding()
     assert env.admin.accept({"thread": t.threads[0], "worker": "qa", "directory": env.dir})[0] == 200
+
+
+# ---- 统计页「复盘」：数字从事件日志重算，记下来的只有本人对每条建议的结论 ----
+def test_review_page_lists_periods_and_remembers_decisions(env, tmp_path):
+    from datetime import datetime
+    from person_bot import review
+    from person_bot.events import Events
+    bj = lambda day, hour: datetime(2026, 12, day, hour, tzinfo=review.BEIJING).timestamp()
+    ev = env.tickets.events = Events(tmp_path / "ev")
+    for i, ticket in enumerate(("T-0053", "T-0054")):                        # 上周四：两张工单登不上客户环境
+        ev.log("gap", bj(17, 13) + i, ticket=ticket, chat="某群", actor="worker", kind="no_access", text="不在授权清单")
+        ev.log("ticket_end", bj(17, 14) + i, ticket=ticket, chat="某群", reason="completed", duration_s=600)
+    now = bj(22, 9)                                                          # 周二上午打开页面
+    env.admin.clock = env.views.clock = lambda: now
+
+    code, page = env.admin.get("reviews", {})
+    assert code == 200 and [p["id"] for p in page["periods"]] == ["current", "2026-W52"]
+    assert page["period"] == "2026-W52" and page["summary"]["tickets"] == 2    # 默认看最近一份周报那一期
+    assert [(x["key"], x["state"], x["raised"]) for x in page["summary"]["items"]] == [("gap:no_access", "pending", True)]
+    assert "「no_access」出现在 2 张工单" in page["text"] and page["states"]["dropped"] == "不做"
+
+    assert env.admin.post("review-item", {"key": "gap:no_access", "state": "dropped", "note": "客户现场的机器"})[0] == 200
+    item = env.admin.get("reviews", {"period": "2026-W52"})[1]["summary"]["items"][0]
+    assert (item["state"], item["raised"], item["note"], item["decided_at"]) == ("dropped", False, "客户现场的机器", now)
+    assert "「no_access」" not in env.admin.get("reviews", {})[1]["text"].split("建议立项")[1]
+
+    assert env.admin.get("reviews", {"period": "current"})[1]["summary"]["tickets"] == 0   # 本周至今
+    for bad in ({"key": "gap:no_access", "state": "done"}, {"key": "../x", "state": "fixed"},
+                {"key": "step_in", "state": "fixed", "note": "长" * 201}):
+        assert env.admin.post("review-item", bad)[0] == 400

@@ -14,6 +14,7 @@ from .config import ConfigStore
 from .effects import HEALTH_FAILURES
 from .executor.launch import team_defaults
 from .feishu.groups import groups as feishu_groups
+from . import review
 from .gitee.api import parse_pr
 from .ids import short
 from .model import Decision, DecisionKind, ReportState, Stage, Ticket, TicketState, Trigger
@@ -454,6 +455,18 @@ class Views:
         for d in s["daily"]:
             w.writerow([d["day"], d["tickets"]])
         return buf.getvalue()
+
+    # ---- 复盘 ----
+    def reviews(self, period: str | None = None, now: float | None = None) -> dict:
+        """统计页「复盘」：各期列表，和选中那一期的指标、建议、处理结论。默认看最近一份周报那一期。
+        数字每次从事件日志重算，记下来的只有本人对每条建议的结论（review_item 事件）。"""
+        now = self.clock() if now is None else now
+        events = self.tickets.events.read(0)
+        periods = review.periods(events[0]["at"] if events else None, now)
+        cur = next((p for p in periods if p["id"] == period), periods[min(1, len(periods) - 1)])
+        s = review.build(events, cur["since"], cur["until"], now)
+        return {"periods": periods, "period": cur["id"], "summary": s, "states": review.STATES,
+                "text": review.render(s, cur["since"], cur["until"])}
 
     # ---- 配置 ----
     def config(self) -> dict:
