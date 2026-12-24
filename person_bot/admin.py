@@ -24,15 +24,15 @@ from .router.cards import policy_card
 from .router.session import router_prompt
 from .store import Store, set_paused
 from .repair import AlreadyDecided
-from . import review
+from . import review, version
 from .tickets import AlreadyResolved
 
 log = logging.getLogger(__name__)
 PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
 ANSWER_LIMIT = 2000  # 后台回答工单问题的字数上限
 
-# 后台可改的配置项（目录走 directories，带检测；版本走 rollback）
-EDITABLE = {"whitelist", "router_cli", "router_model", "router_effort", "worker_model", "worker_effort", "worker_cli", "probe_model", "router_rules", "idle_keep_s", "dm_window_s", "session_keep_s",
+# 后台可改的配置项（目录保存前逐个检测；版本走 rollback）
+EDITABLE = {"whitelist", "directories", "router_cli", "router_model", "router_effort", "worker_model", "worker_effort", "worker_cli", "probe_model", "probe_auto", "router_rules", "idle_keep_s", "dm_window_s", "session_keep_s",
             "slots_auto", "slots_human", "gitee_poll_s", "eval_timeout_s", "repos_root",
             "group_window_s", "followup_window_s", "group_context_window_s", "group_context_rounds",
             "team_communication", "team_scope", "team_delivery", "groups", "environments"}
@@ -147,24 +147,20 @@ class Admin:
         _, err = self._check_environments([row])
         return 200, ({"ok": False, "detail": err} if err else check(env))
 
-    def set_directories(self, body: dict) -> tuple[int, dict]:
-        """维护工作目录：逐个检测，有不通过的就不保存；保存后在后台为非 git 的代码目录预热影子仓库。"""
-        dirs = body["directories"]
+    @staticmethod
+    def _check_directories(dirs: list) -> tuple[list, list, str | None]:
+        """工作目录逐个检测，有不通过的整次保存都不做。返回（规整后的目录，检测结果，错误）。"""
         checks = [check_directory(d["path"]) for d in dirs]
-        if not all(c["ok"] for c in checks):
-            return 400, {"error": "有目录检测不通过", "checks": checks}
-        cur = self.configs.current()
+        bad = [f"{c['path']}：{c['error']}" for c in checks if not c["ok"]]
         value = [{"path": d["path"], "kind": d.get("kind", "code"), "description": d.get("description", ""),
-                  "worktree": bool(d.get("worktree", False)),
-                  "gitee_repo": d.get("gitee_repo")} for d in dirs]
-        code, res = self.save_config({"directories": value}, body.get("base_version", cur.version), "维护工作目录")
-        if code != 200:
-            return code, res
-        saved = self.configs.current()
+                  "worktree": bool(d.get("worktree", False)), "gitee_repo": d.get("gitee_repo") or None} for d in dirs]
+        return value, checks, ("有目录检测不通过：" + "；".join(bad)) if bad else None
+
+    def _warm_later(self, dirs: list, checks: list) -> None:
+        """保存后在后台为非 git 的代码目录预热影子仓库。"""
         if self.shadow is not None:
-            todo = [Path(d["path"]).expanduser() for d, c in zip(value, checks) if d["kind"] == "code" and not c["git"]]
+            todo = [Path(d["path"]).expanduser() for d, c in zip(dirs, checks) if d["kind"] == "code" and not c["git"]]
             threading.Thread(target=self._warm, args=(todo,), name="shadow-warm", daemon=True).start()
-        return 200, {"version": saved.version, "checks": checks}
 
     def _warm(self, paths: list[Path]) -> None:
         for p in paths:
@@ -309,13 +305,13 @@ class Admin:
             return self.playground.sessions()
         if name == "playground/file":
             return self.playground.file(q.get("session"), q.get("trigger"), q.get("name"))
-        if name == "repairs":  # 配置页「CLI 与模型」的修复记录
+        if name == "repairs":  # 配置页「模型与 CLI」的修复记录
             return 200, {"repairs": self.repairs.history() if self.repairs else []}
         if name == "people":
             return self._find_people(q)
         if name == "person":
             return self._resolve_person(q)
-        if name == "repos/list":  # 配置页「Gitee 仓库」的列表：分类 = 命名空间
+        if name == "repos/list":  # 配置页「仓库」的列表
             if self.tickets.repos is None:
                 return 200, {"repos": [], "at": None, "error": "未接入仓库目录"}
             now = self.clock()
@@ -326,10 +322,16 @@ class Admin:
         if name == "repos":  # 选仓库卡片的搜索框
             repos = self.tickets.repos.search(q.get("q") or "", self.clock()) if self.tickets.repos else []
             return 200, {"repos": [{"path": r.path, "desc": r.desc, "local": r.local} for r in repos[:10]]}
+        if name == "version":
+            return 200, version.info()
         v = self.views
+        if name == "ticket":  # 工作台中间那一栏。只有这里给原文，规则见 Views.ticket
+            found = v.ticket(q.get("id"))
+            return (200, found) if found else (404, {"error": "没有这张工单"})
         days = int(q.get("days") or 7) if str(q.get("days") or "7").isdigit() else 7
-        pages = {"home": lambda: v.home(), "tickets": lambda: v.tickets_page(q), "conversations": lambda: v.conversations(q),
-                 "queue": lambda: v.queue(), "stats": lambda: v.stats(days), "stats.csv": lambda: v.stats_csv(days),
+        # 保留 home 接口，网页使用 workbench
+        pages = {"home": lambda: v.home(), "workbench": lambda: v.workbench(), "missed": lambda: v.missed(days),
+                 "stats": lambda: v.stats(days), "stats.csv": lambda: v.stats_csv(days),
                  "config": lambda: v.config(), "reviews": lambda: v.reviews(q.get("period"))}
         if name not in pages:
             return 404, {"error": f"未知页面 {name}"}
@@ -367,7 +369,16 @@ class Admin:
                     if not root or not Path(root).expanduser().is_dir():
                         return 400, {"error": f"目录不存在：{root}"}
                     changes = changes | {"repos_root": root}
-                return self.save_config(changes, int(body["base_version"]), body.get("note") or "后台修改配置")
+                checks = None
+                if "directories" in changes:
+                    dirs, checks, err = self._check_directories(changes["directories"] or [])
+                    if err:
+                        return 400, {"error": err, "checks": checks}
+                    changes = changes | {"directories": dirs}
+                code, res = self.save_config(changes, int(body["base_version"]), body.get("note") or "后台修改配置")
+                if code == 200 and checks is not None:
+                    self._warm_later(changes["directories"], checks)
+                return code, res
             if name == "repos/refresh":  # 不开事务：RepoCatalog 自己分段读写，拉取期间不占库
                 if self.tickets.repos is None:
                     return 404, {"error": "未接入仓库目录"}
@@ -381,8 +392,6 @@ class Admin:
                 return 200, {"version": saved.version}
             if name in ("env-test", "env-keygen"):
                 return self._environment_action(name, body.get("environment") or {})
-            if name == "directories":
-                return self.set_directories(body)
             if name == "check-dirs":
                 return 200, {"checks": [check_directory(d["path"]) for d in body.get("directories") or []]}
             if name == "pause":
@@ -409,6 +418,10 @@ class Admin:
                 return self._choose_repo(body, now)
             if name == "answer":
                 return self._answer(body, now)
+            if name == "owner-reply":
+                return self._owner_reply(body, now)
+            if name == "missed-take":
+                return self._missed_take(body, now)
             if name == "requeue":
                 results = [self.router_commands.cmd_requeue({"trigger_id": t}, now) for t in body["trigger_ids"]]
                 errors = [r[1]["error"] for r in results if r[0] != 200]
@@ -523,6 +536,43 @@ class Admin:
         except AlreadyResolved:
             return 409, {"error": "这个问题已经有人回答，或工单已结束"}
         return 200, {"ok": True}
+
+    def _owner_reply(self, body: dict, now: float) -> tuple[int, dict]:
+        """工作台答复受阻的工单：和本人在飞书私聊里答复走同一条路（Tickets.owner_reply），她的话送回 worker。"""
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > ANSWER_LIMIT:
+            return 400, {"error": f"请输入不超过 {ANSWER_LIMIT} 字的答复"}
+        try:
+            with self.store.tx() as tx:
+                t = self.tickets.load(tx, body["ticket_id"])
+                asking = t.attention is not None or self.tickets._waits_for_person(t)
+                if not asking:
+                    raise AlreadyResolved(t.id)
+                self.tickets.owner_reply(tx, t.id, text.strip(), now, via="后台")
+        except AlreadyResolved:
+            return 409, {"error": "这张工单已经不在等你答复"}
+        return 200, {"ok": True}
+
+    def _missed_take(self, body: dict, now: float) -> tuple[int, dict]:
+        """工作台「没接的消息」：重新研判一条没接的消息；grant 时先把发消息的人加进白名单（只追加，与 pb grant 同一套做法）。"""
+        with self.store.tx() as tx:
+            row = tx.get("trigger", body["trigger_id"])
+        if row is None:
+            return 404, {"error": "找不到这条消息"}
+        config, added = self.configs.current(), None
+        if body.get("grant") and not config.is_whitelisted(row["actor"]):
+            person = self._people().get(row["actor"])
+            if person is None or not str(row["actor"]).startswith("ou_"):
+                return 400, {"error": "查不到这个人的姓名，请到「配置 → 白名单」里添加"}
+            people = [p.to_json() for p in config.whitelist] + [{"name": person["name"], "open_id": row["actor"], "gitee": None}]
+            code, res = self.save_config({"whitelist": people}, config.version, f"在工作台把 {person['name']} 加入白名单")
+            if code != 200:
+                return code, res
+            added = person["name"]
+        code, res = self.router_commands.cmd_requeue({"trigger_id": row["id"]}, now)
+        if code != 200 and not added:
+            return code, res
+        return 200, {"added": added, "requeued": code == 200, "why": None if code == 200 else res["error"]}
 
     def _retry(self, ticket_id: str, now: float) -> tuple[int, dict]:
         """重试：投递失败的立刻重投；worker 还活着就送一条「人工要求重试」，否则续跑。"""

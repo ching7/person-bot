@@ -222,7 +222,7 @@ class Playground:
         return 200, {'ok': True}
 
     def delete(self, body):
-        """从列表里删掉这段对话。已经开出的工单不受影响，仍在「工单」页。"""
+        """从列表里删掉这段对话。已经开出的工单不受影响，仍在工作台。"""
         session = body.get('session')
         if not self._valid(session):
             return 400, {'error': '会话无效'}

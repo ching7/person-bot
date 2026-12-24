@@ -189,7 +189,7 @@ class FeishuApi:
         return _dict(items[0]) if items else None
 
     def chat_name(self, chat_id: str) -> str | None:
-        """群名（后台对话摘要显示用）；群不可达时返回 None。"""
+        """群名（后台显示用）；群不可达时返回 None。"""
         from lark_oapi.api.im.v1 import GetChatRequest
         try:
             r = self.client.im.v1.chat.get(GetChatRequest.builder().chat_id(chat_id).build())

@@ -10,7 +10,7 @@ from .store import Store
 
 # 只影响之后启动的 CLI（含 worker 才读的「交付」团队段）：改了不作废进行中的研判
 LAUNCH_SETTINGS = {"router_cli", "router_model", "router_effort", "worker_cli", "worker_model", "worker_effort",
-                   "team_delivery", "environments", "probe_model"}
+                   "team_delivery", "environments", "probe_model", "probe_auto"}
 TEAM_PROMPT_LIMIT = 2000
 AUTO_CLI = "auto"   # worker_cli 的特殊值：接单时按近期探测耗时选最快的 CLI
 
@@ -81,6 +81,7 @@ class Config(Json):
     worker_effort: dict = dataclasses.field(default_factory=dict)
     worker_cli: dict = dataclasses.field(default_factory=dict)   # 值为 CLI 名，或 auto：接单时取近期探测最快的
     probe_model: dict = dataclasses.field(default_factory=lambda: {"claude": "haiku"})  # 探测用的便宜模型；留空用 CLI 默认
+    probe_auto: bool = False           # 每小时自动探测本机 CLI；默认关，只在后台手动探测
     slots_auto: int = 4
     slots_human: int = 2
     idle_keep_s: int = 7200
@@ -158,6 +159,8 @@ def _validate(c: Config) -> None:
     if (not isinstance(c.probe_model, dict) or set(c.probe_model) - set(c.clis)
             or any(not isinstance(v, str) or len(v) > 200 or any(ch in v for ch in "\n\r\x00 ") for v in c.probe_model.values())):
         raise ValueError("probe_model 须为 CLI → 模型名 的对象，模型名不含空白")
+    if type(c.probe_auto) is not bool:
+        raise ValueError("probe_auto 须为 true 或 false")
     adapter_for(c.router_cli).validate_options(c.router_model, c.router_effort)
     for values in (c.worker_model, c.worker_effort):
         if (not isinstance(values, dict) or set(values) - {"coding", "qa", "summary"}

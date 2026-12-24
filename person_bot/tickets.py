@@ -19,6 +19,7 @@ from .intake import empty_thread, queue_on_thread
 from .model import (ActorKind, Addressed, Assignment, Attention, Input, Mandate, Report, ReportState, Stage, Strength, Ticket, TicketState, Trigger,
                     WorkerKind, AssignmentState)
 from .repos import under_root
+from .version import TEXT as BUILD
 from .workers import profile
 from .store import Store, Tx
 
@@ -233,8 +234,8 @@ class Tickets:
             lines = [head + ("候选仓库：" if web_channel else "回复编号选择：")] + [f"{i}. {c}" for i, c in enumerate(candidates, 1)]
         else:
             lines = [head]
-        lines.append("请在后台「待处理」里选择仓库、改为问答或放弃。" if web_channel else
-                     "回复「不涉及代码」改为问答处理，回复「放弃」不处理。也可以在后台「待处理」里选。")
+        lines.append("请在后台「工作台」里选择仓库、改为问答或放弃。" if web_channel else
+                     "回复「不涉及代码」改为问答处理，回复「放弃」不处理。也可以在后台「工作台」里选。")
         text = "\n".join(lines)
         self.outbox.queue(tx, key=key("attention", "owner", att.id if att else t.id), ticket_id=t.id,
                           worker=t.worker.value, channel=web_channel or f"user:{owner}", purpose="attention", text=text,
@@ -407,7 +408,7 @@ class Tickets:
         body = "\n".join(x for x in (report.summary if blocked else "", report.question or "") if x)
         dm = (f"工单 {label}「{t.title}」（{self.chat_name(tx, t) or '未知会话'}）{'受阻' if blocked else '想问你'}：\n{body}\n"
               f"推荐：{report.recommend or '（没有给出）'}\n"
-              f"引用这条消息回复，或以 {label} 开头；回「按推荐」即采纳。也可以在后台「待处理」里处理。")
+              f"引用这条消息回复，或以 {label} 开头；回「按推荐」即采纳。也可以在后台「工作台」里处理。")
         self.outbox.queue(tx, key=k, ticket_id=t.id, worker=t.worker.value,
                           channel=f"user:{self.configs.current().owner_open_id}", purpose="attention", text=dm,
                           reply_to=None, now=now, limit=len(dm))
@@ -473,23 +474,23 @@ class Tickets:
                 a, b = self.todo_options(x)
                 dm = (f"提醒：工单 {x['short']}「{x['title']}」（{x.get('chat') or '未知会话'}）有件事还在等你决定，"
                       f"已经等了 {int((now - x['at']) // 60)} 分钟：\n{x['text']}\n"
-                      f"回复 1：{a}\n回复 2：{b}\n也可以在后台「待处理」里点。")
+                      f"回复 1：{a}\n回复 2：{b}\n也可以在后台「工作台」里点。")
                 self.outbox.queue(tx, key=key("owner-todo-remind", x["id"]), ticket_id=None, worker=None,
                                   channel=f"user:{self.configs.current().owner_open_id}", purpose="attention", text=dm,
                                   reply_to=None, now=now, limit=len(dm))
 
-    def owner_reply(self, tx: Tx, ticket_id: str, text: str, now: float) -> None:
-        """林晓在私聊里答复群工单的提问或受阻：她的话作为本人输入送给 worker。"""
+    def owner_reply(self, tx: Tx, ticket_id: str, text: str, now: float, via: str = "私聊") -> None:
+        """林晓在私聊或后台答复工单的提问或受阻：她的话作为本人输入送给 worker。"""
         t = self.load(tx, ticket_id)
         if t.state != TicketState.open or t.waiting:
             raise AlreadyResolved(ticket_id)
         if t.attention is not None:
-            self.answer(tx, ticket_id, text, now, via="私聊")
+            self.answer(tx, ticket_id, text, now, via=via)
             return
         if self.cards is not None:
             self.cards.step(tx, t.id, "林晓已答复，继续处理", now)
         self._add_input(tx, t, Input(key("input", t.id, "owner-reply", repr(now)), "note", None,
-                                     f"林晓在私聊里答复了你报的受阻：{text}", now, owned=True), now)
+                                     f"林晓在{via}里答复了你报的受阻：{text}", now, owned=True), now)
 
     def _add_input(self, tx: Tx, t: Ticket, inp: Input, now: float) -> Ticket:
         t = replace(t, inputs=t.inputs + (inp,))
@@ -600,7 +601,7 @@ class Tickets:
 
     def add_owner_todo(self, tx: Tx, t: Ticket, text: str, now: float, options: tuple[str, str] | None = None,
                        action: dict | None = None) -> dict:
-        """记一条本人待办：私聊本人（后台演练的工单只进后台），列进后台「待处理」，直到本人选了其中一个选项。
+        """记一条本人待办：私聊本人（后台演练的工单只进后台），列进后台「工作台」，直到本人选了其中一个选项。
         工单照常结束，待办独立存在：对方的结果不被这件事卡住，本人的事也不会随工单结束而消失。
         action 是本人选第一项后由程序直接执行的动作（目前只有放行文件）；没有 action 而 worker 给了选项时，
         本人的选择会作为她的话送回这张工单。同一张工单的同一件事（同一文件或同一句话）只记一条。"""
@@ -619,7 +620,7 @@ class Tickets:
         if not web:
             a, b = self.todo_options(todo)
             dm = (f"工单 {label}「{t.title}」（{chat or '未知会话'}）需要你决定：\n{text}\n"
-                  f"回复 1：{a}\n回复 2：{b}\n也可以在后台「待处理」里点。")
+                  f"回复 1：{a}\n回复 2：{b}\n也可以在后台「工作台」里点。")
             self.outbox.queue(tx, key=key("owner-todo", todo["id"]), ticket_id=None, worker=None,
                               channel=f"user:{self.configs.current().owner_open_id}", purpose="attention", text=dm,
                               reply_to=None, now=now, limit=len(dm))
@@ -980,7 +981,7 @@ class Tickets:
         t = self.load(tx, ticket_id)
         old = tuple(replace(x, state=AssignmentState.ended, ended_at=a.started_at)
                     if x.state != AssignmentState.ended else x for x in t.assignments)
-        self.save(tx, replace(t, assignments=old + (a,)))
+        self.save(tx, replace(t, assignments=old + (a,), build=t.build or BUILD))  # 第一次开始执行时记下版本
 
     def assignment_update(self, tx: Tx, ticket_id: str, **fields) -> None:
         t = self.load(tx, ticket_id)

@@ -113,7 +113,14 @@ def test_rollback(env):
 
 
 def test_get_pages_and_probe(env):
-    assert env.admin.get("home", {})[0] == 200
+    for page in ("home", "workbench", "missed", "stats", "config", "reviews", "version"):
+        assert env.admin.get(page, {})[0] == 200, page
+    for gone in ("tickets", "conversations", "queue"):   # 改版后并进了 workbench、missed
+        assert env.admin.get(gone, {})[0] == 404, gone
+    assert env.admin.post("directories", {"directories": []})[0] == 404   # 工作目录并进了 config
+    tid = accept(env)
+    assert env.admin.get("ticket", {"id": tid})[1]["ticket"]["id"] == tid
+    assert env.admin.get("ticket", {"id": "nope"})[0] == 404 and env.admin.get("ticket", {})[0] == 404
     assert isinstance(env.admin.get("stats.csv", {"days": "30"})[1], str)
     assert env.admin.get("nope", {})[0] == 404
     assert env.admin.post("probe", {"name": "git"})[1] == {"clis": [{"name": "git"}]}
@@ -216,14 +223,27 @@ def test_close_session_only_for_ended_and_unattached(env):
     assert code == 200 and res["how"] == "会话已经不在了"
 
 
-def test_tickets_page_marks_live_sessions(env):
+def test_workbench_marks_live_sessions_and_records_build(env):
+    from person_bot import version
     tid = accept(env)
     _with_session(env, tid)
     env.views.sessions = lambda: {"pb-t1"}
-    [row] = env.views.tickets_page({})["rows"]
-    assert row["session_alive"]
+    [item] = env.views.workbench()["items"]
+    assert item["ticket"]["session_alive"] and item["ticket"]["build"] == version.TEXT   # 开始执行时记下版本
+    assert env.views.ticket(tid)["ticket"]["session_alive"]
     env.views.sessions = set
-    assert not env.views.tickets_page({})["rows"][0]["session_alive"]
+    assert not env.views.workbench()["items"][0]["ticket"]["session_alive"]
+
+
+def test_old_ticket_without_build_field_still_loads(env):
+    """旧数据没有 build 字段：照常读，显示时为空。"""
+    tid = accept(env)
+    with env.store.tx() as tx:
+        row = tx.get("ticket", tid)
+        row.pop("build")
+        tx.put("ticket", tid, row, open=1, created_at=row["created_at"])
+    assert env.views.workbench()["items"][0]["ticket"]["build"] == ""
+    assert env.views.ticket(tid)["ticket"]["build"] == ""
 
 
 def test_people_search_keeps_duplicate_names_and_resolves_verified_account(env):
@@ -458,3 +478,93 @@ def test_review_page_lists_periods_and_remembers_decisions(env, tmp_path):
     for bad in ({"key": "gap:no_access", "state": "done"}, {"key": "../x", "state": "fixed"},
                 {"key": "step_in", "state": "fixed", "note": "长" * 201}):
         assert env.admin.post("review-item", bad)[0] == 400
+
+
+# ---- 工作台：受阻答复、没接的消息、统一保存 ----
+def _blocked(env):
+    from person_bot.model import Report, ReportState
+    tid = accept(env, worker="coding")
+    env.tickets.report(tid, Report(ReportState.blocked, "测试环境连不上", NOW - 100, recommend="先只跑单元测试"), NOW - 100)
+    assert [p["kind"] for p in env.views.home(NOW)["pending"]] == ["blocked"]
+    return tid
+
+
+def test_owner_reply_from_workbench_takes_the_same_path_as_dm(env):
+    """受阻工单：网页上答复和飞书私聊里答复走同一条路，话作为本人输入送回 worker，工单不再算受阻。"""
+    tid = _blocked(env)
+    assert env.admin.post("owner-reply", {"ticket_id": tid, "text": " "})[0] == 400
+    assert env.admin.post("owner-reply", {"ticket_id": tid, "text": "按推荐办：先只跑单元测试"}) == (200, {"ok": True})
+    with env.store.tx() as tx:
+        t = env.tickets.load(tx, tid)
+        effects = [e["key"] for e in tx.select("effect", "kind='delivery'")]
+    last = t.inputs[-1]
+    assert last.owned and last.kind == "note" and last.text == "林晓在后台里答复了你报的受阻：按推荐办：先只跑单元测试"
+    assert last.id in effects and env.views.home(NOW)["pending"] == []
+    assert env.admin.post("owner-reply", {"ticket_id": tid, "text": "再说一次"})[0] == 409   # 已经不在等答复
+    with env.store.tx() as tx:   # 私聊里答复用的是同一个方法
+        dm = env.tickets.load(tx, _blocked_again(env, tid))
+    assert dm.inputs[-1].text == "林晓在私聊里答复了你报的受阻：换个环境"
+
+
+def _blocked_again(env, tid):
+    from person_bot.model import Report, ReportState
+    env.tickets.report(tid, Report(ReportState.blocked, "还是连不上", NOW - 50, recommend="换个环境"), NOW - 50)
+    with env.store.tx() as tx:
+        env.tickets.owner_reply(tx, tid, "换个环境", NOW - 40)
+    return tid
+
+
+def test_owner_reply_answers_a_pending_question_too(env):
+    tid = _asking(env)
+    assert env.admin.post("owner-reply", {"ticket_id": tid, "text": "生产环境"})[0] == 200
+    with env.store.tx() as tx:
+        t = env.tickets.load(tx, tid)
+    assert t.attention is None and "林晓在后台回答了你的问题" in t.inputs[-1].text
+
+
+def _stranger(env, how=Addressed.mention_bot, msg="om_s"):
+    with env.store.tx() as tx:
+        tx.kv_set("feishu-user-names", {"ou_x": "赵敏 zhaomin"})
+    t = trig(msg, actor="ou_x", addressed=how, chat="oc_g", thread=f"oc_g:{msg}", at=NOW - 60)
+    assert env.intake.receive(t, now=NOW - 60) == "filtered"
+    return t
+
+
+def test_missed_take_grants_whitelist_then_requeues(env):
+    """没接的消息「加入白名单并处理」：只追加白名单，再把那条消息放回研判。"""
+    t = _stranger(env)
+    assert env.admin.post("missed-take", {"trigger_id": t.id})[0] == 400   # 不加白名单过不了准入
+    assert not env.configs.current().is_whitelisted("ou_x")
+    code, res = env.admin.post("missed-take", {"trigger_id": t.id, "grant": True})
+    assert (code, res) == (200, {"added": "赵敏", "requeued": True, "why": None})
+    people = env.configs.current().whitelist
+    assert [p.name for p in people] == ["林晓", "赵敏"] and people[1].open_id == "ou_x"
+    with env.store.tx() as tx:
+        assert t.id in tx.get("thread", "oc_g:om_s")["pending"]
+    assert env.views.missed()["rows"] == []   # 回到研判队列，不再算没接
+    assert env.admin.post("missed-take", {"trigger_id": "nope"})[0] == 404
+
+
+def test_missed_take_reports_when_message_still_cannot_be_judged(env):
+    """加了白名单，但那条消息只 @ 了本人、群又只接 @bot：白名单照加，并说明这条为什么没重新研判。"""
+    t = _stranger(env, Addressed.mention_owner)
+    code, res = env.admin.post("missed-take", {"trigger_id": t.id, "grant": True})
+    assert code == 200 and res["added"] == "赵敏" and res["requeued"] is False and "没有通过准入" in res["why"]
+
+
+def test_config_saves_directories_with_other_changes_as_one_version(env, tmp_path):
+    """配置页一次保存只生成一个版本：工作目录和别的设置一起存，目录检测不过整次都不存。"""
+    ok = tmp_path / "code"
+    ok.mkdir()
+    base = env.configs.current().version
+    dirs = [{"path": str(ok), "kind": "code", "description": "代码", "worktree": True, "gitee_repo": ""}]
+    code, res = env.admin.post("config", {"changes": {"slots_auto": 6, "directories": dirs + [
+        {"path": str(tmp_path / "missing"), "kind": "code", "description": "x"}]}, "base_version": base})
+    assert code == 400 and "missing" in res["error"] and res["checks"][1]["ok"] is False
+    assert env.configs.current().version == base and env.configs.current().slots_auto == 4
+    code, res = env.admin.post("config", {"changes": {"slots_auto": 6, "directories": dirs}, "base_version": base,
+                                          "note": "修改：工作目录、时限与并发"})
+    assert code == 200 and res["version"] == base + 1
+    c = env.configs.current()
+    assert c.slots_auto == 6 and c.directories[0].worktree is True and c.directories[0].gitee_repo is None
+    assert env.configs.history()[0]["note"] == "修改：工作目录、时限与并发"

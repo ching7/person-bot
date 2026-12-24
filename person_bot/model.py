@@ -162,7 +162,7 @@ class Report(Json):
     question: str | None = None
     reply_to: str | None = None
     pr: str | None = None
-    owner_todo: str | None = None     # 只有本人能做的事：程序会私聊本人并列进后台「待处理」
+    owner_todo: str | None = None     # 只有本人能做的事：程序会私聊本人并列进后台「工作台」
     owner_options: str | None = None  # 给本人的两个选项，"A|B"；她选的那个会送回工单
     recommend: str | None = None      # 提问或受阻时 worker 推荐的做法（带理由），不能只丢一个问句
 
@@ -238,6 +238,7 @@ class Ticket(Json):
     effort: str = ""
     waiting: str | None = None        # choose_repo | cloning：等待中，没有 Assignment，不占槽位
     handoff: str | None = None        # 定位阶段 worker 写给仓库阶段自己的交接说明（pb workspace --note）
+    build: str = ""                # 开始执行时的程序版本（version.TEXT）；旧工单没有
 
 
     def owns(self, trigger_id: str) -> bool:

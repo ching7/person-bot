@@ -275,7 +275,7 @@ def test_handled_todo_is_not_reminded(env):
 def test_ticket_already_asking_the_owner_gets_one_reminder_not_two(env):
     """群工单受阻并留了待办：受阻那条提醒已经在说这张工单，待办不再另发；她答复之后待办还在的，再提醒。"""
     t = accept(env)
-    env.tickets.report(t.id, Report(ReportState.blocked, "登不上测试环境", 10.0, recommend="用 29.49 复现",
+    env.tickets.report(t.id, Report(ReportState.blocked, "登不上测试环境", 10.0, recommend="用预发布环境复现",
                                     owner_todo="给测试环境开账号"), 10.0)
     remind = lambda: [r["text"][:2] + ("答复" if "等你答复" in r["text"] else "决定") for r in outbox(env)
                       if r["text"].startswith("提醒")]

@@ -44,12 +44,13 @@ def test_admin_directories_checks_and_saves(tmp_path):
     try:
         ok_dir = tmp_path / "code"
         ok_dir.mkdir()
-        code, data = app.admin.post("directories", {"directories": [
-            {"path": str(tmp_path / "missing"), "kind": "code", "description": "x"}]})
+        version = app.configs.current().version
+        code, data = app.admin.post("config", {"base_version": version, "changes": {"directories": [
+            {"path": str(tmp_path / "missing"), "kind": "code", "description": "x"}]}})
         assert code == 400 and data["checks"][0]["ok"] is False
-        code, data = app.admin.post("directories", {"directories": [
-            {"path": str(ok_dir), "kind": "code", "description": "代码"}]})
-        assert code == 200 and data["checks"][0]["git"] is False
+        code, data = app.admin.post("config", {"base_version": version, "changes": {"directories": [
+            {"path": str(ok_dir), "kind": "code", "description": "代码"}]}})
+        assert code == 200 and data["version"] == version + 1
         assert app.configs.current().directories[0].path == str(ok_dir)
         assert app.configs.current().directories[0].worktree is False
         code, data = app.admin.post("check-dirs", {"directories": [{"path": str(ok_dir)}]})

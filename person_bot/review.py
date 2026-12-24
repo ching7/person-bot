@@ -51,7 +51,7 @@ def _day(t: float) -> str:
 
 
 def decisions(events: list[dict]) -> dict[str, dict]:
-    """每条建议最近一次的处理结论（后台「统计 → 复盘」里记的 review_item 事件）。"""
+    """每条建议最近一次的处理结论（后台「统计」里记的 review_item 事件）。"""
     out = {}
     for e in events:
         if e["event"] == "review_item" and e["data"].get("key"):
@@ -70,6 +70,26 @@ def _step_ins(events: list[dict]) -> list[tuple[float, str, bool]]:
         elif e["event"] == "owner_step_in" and e.get("ticket"):
             out.append((e["at"], e["ticket"], asked.get(e["ticket"], False)))
     return out
+
+
+def stepped_in(events: list[dict]) -> set[str]:
+    """本人主动下场的工单（不含她在答复 bot 的提问、受阻或待办）。统计页「你主动介入」用同一口径。"""
+    return {t for _, t, asked in _step_ins(events) if not asked}
+
+
+def followed_up(events: list[dict]) -> set[str]:
+    """对方在结果之后又追问的工单。统计页「答完没再追问」用同一口径。"""
+    return {e["ticket"] for e in events if e["event"] == "followup" and e.get("ticket")}
+
+
+def item_tickets(events: list[dict]) -> dict[str, list[str]]:
+    """每条建议涉及哪些工单（后台「统计」里点「看这几张」用），键与 _items 的 key 一致。"""
+    out: dict[str, set] = {"step_in": stepped_in(events),
+                           "feedback_down": {t for t, x in _feedback(events).items() if x["down"] and t}}
+    for e in events:
+        if e["event"] == "gap" and e.get("ticket"):
+            out.setdefault(f"gap:{e['data'].get('kind') or '未分类'}", set()).add(e["ticket"])
+    return {k: sorted(v) for k, v in out.items() if v}
 
 
 def _open_todos(todos: list[dict]) -> list[dict]:
@@ -153,8 +173,8 @@ def summarize(events: list[dict], now: float, decided: dict[str, dict] | None = 
     for e in by("turn"):
         work[e.get("ticket")] += e["data"].get("duration_s") or 0
     steps = _step_ins(events)
-    active, asked = {t for _, t, a in steps if not a}, {t for _, t, a in steps if a}
-    followed = {e["ticket"] for e in by("followup") if e.get("ticket")}
+    active, asked = stepped_in(events), {t for _, t, a in steps if a}
+    followed = followed_up(events)
     todos = by("owner_todo")
     created = [e for e in todos if e["data"].get("stage") == "created"]
     done = [e for e in todos if e["data"].get("stage") == "done"]
@@ -234,7 +254,7 @@ def render(s: dict, since: float, until: float) -> str:
     if s["todo_open"]:
         todo.append(f"{len(s['todo_open'])} 条本人待办还没处理")
     lines += ["", "建议立项：" + ("；".join(todo) if todo else "本期没有达到阈值的项。"),
-              "每条建议的处理结论记在后台「统计 → 复盘」，标了已修或不做的下期不再重复提。"]
+              "每条建议的处理结论记在后台「统计」，标了已修或不做的下期不再重复提。"]
     return "\n".join(lines)
 
 

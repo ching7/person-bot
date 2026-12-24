@@ -105,7 +105,7 @@ class Intake:
                     x.get("dm") and x["state"] == "pending" for x in tx.kv_get("cli-repairs") or [])
                 if todos and (selecting or repairing):
                     self._tell_owner(tx, todos[-1]["ticket_id"], trigger,
-                                     "这条回复可能对应多项操作。请在后台「待处理」里选择具体事项。", now)
+                                     "这条回复可能对应多项操作。请在后台「工作台」里选择具体事项。", now)
                     return "ambiguous", "本人回复对应多项操作", []
         # 0. 林晓私聊回复选仓库（编号 / 候选 / 不涉及代码 / 放弃）；不匹配就照常处理
         chosen = self._repo_choice(tx, trigger, config, now)
@@ -261,7 +261,7 @@ class Intake:
         try:
             self.tickets.resolve_repo(tx, tid, choice, now)
         except ValueError as e:
-            self._tell_owner(tx, tid, trigger, f"没选成：{e}。可以在后台「待处理」里选。", now)
+            self._tell_owner(tx, tid, trigger, f"没选成：{e}。可以在后台「工作台」里选。", now)
             return "repo-choice", f"没选成：{e}", [tid]
         tx.kv_set(rk, None)
         self._tell_owner(tx, tid, trigger, chosen_text(choice), now)
@@ -308,7 +308,7 @@ class Intake:
                 return "filtered", "消息早于本人待办", []
             if sum(label is None or x["short"] == label for x in pending) != 1:
                 self._tell_owner(tx, target["ticket_id"], trigger,
-                                 "有多条待办，请带上工单号回复。同一工单有多条时，请在后台「待处理」里选择。", now)
+                                 "有多条待办，请带上工单号回复。同一工单有多条时，请在后台「工作台」里选择。", now)
                 return "ambiguous", "本人回复没有唯一待办", []
             hit = self.tickets.finish_owner_todo(tx, now, "dm", todo_id=target["id"], choice=choice)
             rest = [x["short"] for x in pending if x["id"] != target["id"]]

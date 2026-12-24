@@ -1,6 +1,6 @@
 """本机 CLI 探测（spec §11）：版本、身份，以及 worker 用的 CLI 能不能真跑完一个回合。
 
-启动时探测一次，之后每 INTERVAL_S 秒定时探测，后台也可手动触发；结果存 kv cli-probe。
+默认只在后台手动触发；配置里打开 probe_auto 后每 INTERVAL_S 秒定时探测一次。结果存 kv cli-probe。
 只查版本会漏掉「装着但起不来」：DSH 引擎升级后 dsh-TUI 插件不兼容，`dst --version`、`dst doctor` 都正常，
 worker 却一直起不来（2026-11-26 群总结工单 T-0020）。所以 worker 用的 CLI 还要真跑一个回合。"""
 from __future__ import annotations
@@ -24,9 +24,10 @@ from .store import Store
 
 TIMEOUT_S = 10
 INTERVAL_S = 3600    # 定时探测间隔：每次真跑回合会花一点模型额度
+TICK_S = 60          # 定时探测打开后，多久看一次到没到点
 WORK_TIMEOUT_S = 300   # dsh-TUI 冷启动加模型回话实测会超过 2 分钟
 POLL_S = 2           # TUI 回合探测看画面的间隔
-FRESH_S = 2 * INTERVAL_S   # 自动选 CLI 只信这段时间内的探测结果
+FRESH_S = 2 * INTERVAL_S   # 定时探测开着时，自动选 CLI 只信这段时间内的探测结果
 PROBE_MODELS = {"claude": "haiku"}   # 探测用的便宜模型；没列出的沿用 CLI 默认模型（后台可改）
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 
@@ -48,7 +49,7 @@ def _larkbot(out: str) -> tuple[bool, str]:
 
 
 def _gcode(out: str) -> tuple[bool, str]:
-    ok = "code.iflyte" in out
+    ok = "gitee.example.com" in out
     return ok, "已登录 gitee.example.com" if ok else out.strip()[:80]
 
 
@@ -308,11 +309,25 @@ def probe(name: str, run: Callable = subprocess.run, spec: dict | None = None, t
     return r
 
 
-def fastest(rows: list[dict], clis, now: float) -> str | None:
-    """自动选 CLI：近期探测回合正常的里面耗时最短的；没有可信结果时返回 None，由调用方用默认值。"""
+def fastest(rows: list[dict], clis, now: float, fresh_s: float | None = FRESH_S) -> str | None:
+    """自动选 CLI：探测回合正常的里面耗时最短的；没有可信结果时返回 None，由调用方用默认值。
+    fresh_s：结果多久内可信；None 不限（定时探测关着时结果不会自己更新，以最近一次手动探测为准）。"""
     ok = [r for r in rows or [] if r.get("name") in clis and r.get("status") == "ok"
-          and r.get("latency_s") is not None and now - (r.get("at") or 0) <= FRESH_S]
+          and r.get("latency_s") is not None and (fresh_s is None or now - (r.get("at") or 0) <= fresh_s)]
     return min(ok, key=lambda r: (r["latency_s"], r["name"]))["name"] if ok else None
+
+
+def probe_due(store: Store, config, now: float, run_all: Callable[[], object]) -> bool:
+    """定时探测的一拍：开关关着、或上次全部探测还没满一个间隔，就什么都不做。返回这次有没有探测。
+    重启不会重新探测；从关到开时，结果已经过期的一分钟内补一次。"""
+    if not config.probe_auto:
+        return False
+    with store.tx() as tx:
+        at = {r["name"]: r.get("at") or 0 for r in tx.kv_get("cli-probe") or []}
+    if min(at.get(n, 0) for n in PROBES) + INTERVAL_S > now:
+        return False
+    run_all()
+    return True
 
 
 def probe_all(store: Store, now: float, only: str | None = None, run: Callable = subprocess.run,

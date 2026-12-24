@@ -49,7 +49,7 @@ from .sources import Source
 from .store import Store
 from .tickets import Tickets
 from .views import Views
-from .probe import INTERVAL_S as PROBE_INTERVAL_S, probe_all
+from .probe import TICK_S as PROBE_TICK_S, probe_all, probe_due
 from .repair import Repairs
 from . import review
 
@@ -169,6 +169,7 @@ def build(state: Path, port: int, creds: tuple[str, str]) -> SimpleNamespace:
     app.tickets = Tickets(app.store, app.configs, app.effects, app.outbox, relay=app.relay, repos=app.repos,
                           cards=app.cards, events=app.events)
     probe = lambda name: probe_all(app.store, time.time(), only=name, models=app.configs.current().probe_model)
+    app.probe = probe
     app.repairs = Repairs(app.store, app.configs, app.outbox, probe, prompt=ROOT / "prompts" / "repair.md")
     app.intake = Intake(app.store, app.configs, app.tickets, repairs=app.repairs)
     app.playground = Playground(app.store, app.configs, app.intake, app.outbox, files_root=state / "attachments")
@@ -257,7 +258,7 @@ def serve(state: Path, port: int = 8787) -> None:
     every(2, "executor", app.executor.run_once)
     every(5, "clone", app.cloner.run_once)        # 克隆最长 10 分钟，单独一个线程，不拖住派工和投递
     every(2, "router", app.router.run_once)
-    every(PROBE_INTERVAL_S, "probe", lambda now: probe_all(app.store, now, models=app.configs.current().probe_model))  # 启动即探测一次，含真跑回合
+    every(PROBE_TICK_S, "probe", lambda now: probe_due(app.store, app.configs.current(), now, lambda: app.probe(None)))  # 配置里打开定时检测才跑，默认关
     every(30, "repair", app.repairs.run_once)   # 探测失败的 CLI：复测、配方、诊断；诊断要几分钟，单独一个线程
     every(600, "cleanup", app.executor.cleanup)
     every(600, "chat-names", lambda now: fill_chat_names(app.store, app.api, now))
@@ -308,7 +309,7 @@ def accept(port: int, body: dict) -> int:
 
 
 def weekly_review(app: SimpleNamespace, now: float) -> bool:
-    """每周一次：把截至本周一 9 点（北京时间）的 7 天复盘私聊给本人，与后台「统计 → 复盘」里那一期是同一段。
+    """每周一次：把截至本周一 9 点（北京时间）的 7 天复盘私聊给本人，与后台「统计」里那一期是同一段。
     发没发过记在 kv 里，重启不重复发。"""
     with app.store.tx() as tx:
         if not review.weekly_due(now, tx.kv_get("review-week")):

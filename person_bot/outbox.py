@@ -75,7 +75,7 @@ class Outbox:
             row["failures"] += 1
             row["error"] = error
             self._put(tx, row)
-            if row["failures"] == HEALTH_FAILURES:  # 连续失败到进入「待处理」的那一次记一条
+            if row["failures"] == HEALTH_FAILURES:  # 连续失败到进入「工作台」的那一次记一条
                 self._notify_fail(row, "failing")
             effect = tx.get("effect", f"reply:{key}")
             if effect:

@@ -1,6 +1,6 @@
 [project]
 name = "person-bot"
-version = "1.1.0"
+version = "2026.12.22"
 requires-python = ">=3.12"
 dependencies = ["lark-oapi"]
 

@@ -1,5 +1,5 @@
 """探测失败后的自动修复：先复测排除偶发，再按固定配方修；配方修不了的交给 claude 只读诊断，给出原因和修复命令，
-私聊本人确认（或在后台点）后才执行。每一次处理都记进 kv cli-repairs，后台「CLI 与模型」页能看到全部记录。
+私聊本人确认（或在后台点）后才执行。每一次处理都记进 kv cli-repairs，后台「配置 → 模型与 CLI」能看到全部记录。
 
 只有配方里写死的动作会不经确认就执行；模型给出的命令一律原样展示给本人，同意后才跑。"""
 from __future__ import annotations
@@ -163,11 +163,11 @@ class Repairs:
             lines = [head, f"原因：{rec['cause']}", "拟执行："] + [f"{i}. {c}" for i, c in enumerate(rec["commands"], 1)]
             if rec["risk"]:
                 lines.append(f"风险：{rec['risk']}")
-            lines.append(f"回复「同意」执行，回复「拒绝」不处理（有多条待确认时带上编号，如「同意 {rec['id']}」）；也可以在后台「CLI 与模型」页处理。")
+            lines.append(f"回复「同意」执行，回复「拒绝」不处理（有多条待确认时带上编号，如「同意 {rec['id']}」）；也可以在后台「配置 → 模型与 CLI」处理。")
             text = "\n".join(lines)
             rec["dm"] = len(text) <= DM_LIMIT
             if not rec["dm"]:
-                text = f"{head}\n原因：{rec['cause']}\n修复命令较长，请到后台「CLI 与模型」页查看全文并确认。"
+                text = f"{head}\n原因：{rec['cause']}\n修复命令较长，请到后台「配置 → 模型与 CLI」查看全文并确认。"
             self._put(tx, rec)
             self._tell(tx, key("repair", rec["id"], "ask"), text, now, "attention")
         elif rec["state"] == "manual":
@@ -178,7 +178,7 @@ class Repairs:
                        f"本机 CLI「{rec['name']}」探测失败，已自动修复（{rec['id']}，{rec['how']}）：{rec['fault']}", now)
         elif rec["state"] == "failed":
             self._tell(tx, key("repair", rec["id"], "done"),
-                       f"{rec['id']} 执行后「{rec['name']}」仍然跑不通：{rec.get('after') or ''}\n执行记录见后台「CLI 与模型」页。", now)
+                       f"{rec['id']} 执行后「{rec['name']}」仍然跑不通：{rec.get('after') or ''}\n执行记录见后台「配置 → 模型与 CLI」。", now)
 
     # ---- 确认：私聊回复与后台按钮共用，先到者生效 ----
     def decide(self, tx: Tx, rid: str, approve: bool, via: str, now: float) -> dict:

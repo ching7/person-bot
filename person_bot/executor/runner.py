@@ -202,7 +202,7 @@ class Executor:
                 return  # 每个回合最多私聊一次；后台「疑似卡住」卡片照常按最新一次显示
             text = (f"工单 {short(t.id, t.seq)}「{t.title[:40]}」疑似卡住：{int(idle // 60)} 分钟没有任何活动"
                     + (f"，画面报错：{error}" if error else "")
-                    + f"。查看：tmux attach -t {a.session}，也可以在后台「待处理」里重试或停止。")
+                    + f"。查看：tmux attach -t {a.session}，也可以在后台「工作台」里重试或停止。")
             self.tickets.outbox.queue(tx, key=key("stall", a.id, repr(a.turn_started_at), repr(a.active_at)),
                                       ticket_id=t.id, worker=t.worker.value,
                                       channel=t.channels[0] if t.channels and t.channels[0].startswith("web:") else f"user:{config.owner_open_id}",

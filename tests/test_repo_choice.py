@@ -91,7 +91,7 @@ def test_choose_repo_sends_owner_dm(env):
     assert (row["channel"], row["purpose"], row["reply_to"]) == (DM, "attention", None)
     assert row["text"] == (f"工单 {short(t.id, t.seq)}「修登录」要的仓库我定不下来（登录是哪个端？）。回复编号选择：\n"
                            "1. ns/a\n2. ns/b\n"
-                           "回复「不涉及代码」改为问答处理，回复「放弃」不处理。也可以在后台「待处理」里选。")
+                           "回复「不涉及代码」改为问答处理，回复「放弃」不处理。也可以在后台「工作台」里选。")
     with env.store.tx() as tx:
         assert tx.kv_get(f"repo-choice:{OWNER_OPEN_ID}") == {"ticket_id": t.id, "candidates": ["ns/a", "ns/b"], "at": 1.0}
 

@@ -141,6 +141,14 @@ def test_dsh_tui_exited(tmp_path):
     assert r["status"] == "broken" and r["detail"] == "进程已退出：Error: no profile"
 
 
+def test_gcode_identity_matches_example_host(tmp_path):
+    b = tmp_path / "gcode"
+    b.write_text("")
+    spec = {**PROBES["gcode"], "bin": str(b)}
+    r = probe("gcode", run=fake({"auth status": (0, "Logged in to gitee.example.com")}), spec=spec)
+    assert r["status"] == "ok" and r["identity"] == "已登录 gitee.example.com"
+
+
 def test_probe_identity_warn(tmp_path):
     b = tmp_path / "gcode"
     b.write_text("")
@@ -274,7 +282,29 @@ def test_fastest_picks_quickest_healthy_recent_cli():
     assert fastest(rows, clis, 200.0) == "codex"
     assert fastest(rows, ("claude", "dsh"), 200.0) == "claude"
     assert fastest(rows, clis, 100.0 + FRESH_S + 1) is None      # 结果太旧不信
+    assert fastest(rows, clis, 100.0 + 30 * 86400, None) == "codex"   # 定时探测关着：以最近一次手动探测为准
     assert fastest(None, clis, 200.0) is None
+
+
+def test_scheduled_probe_is_off_by_default_and_runs_once_per_interval(store):
+    from person_bot.config import Config, _validate
+    from person_bot.probe import INTERVAL_S, probe_due
+    ran = []
+
+    def tick(config, now):
+        def run():
+            ran.append(now)
+            with store.tx() as tx:
+                tx.kv_set("cli-probe", [{"name": n, "status": "ok", "at": now} for n in PROBES])
+        return probe_due(store, config, now, run)
+    off, on = Config(), Config(probe_auto=True)
+    assert off.probe_auto is False and tick(off, 1e6) is False and ran == []      # 默认关：启动时也不探测
+    assert tick(on, 1e6) is True                                                  # 打开后没有结果：马上补一次
+    assert tick(on, 1e6 + INTERVAL_S - 1) is False                                # 没到点（含重启后）：不重复
+    assert tick(on, 1e6 + INTERVAL_S) is True and len(ran) == 2
+    assert tick(off, 1e6 + 9 * INTERVAL_S) is False
+    with pytest.raises(ValueError):
+        _validate(Config(probe_auto="yes"))
 
 
 def test_dsh_probe_reuses_one_workspace_and_sweeps_its_cache(tmp_path, monkeypatch):

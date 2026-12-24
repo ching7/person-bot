@@ -7,7 +7,7 @@ from typing import Any
 
 from .config import AUTO_CLI, LAUNCH_SETTINGS, Config, ConfigStore
 from .gate import JOIN_REASON
-from .probe import fastest
+from .probe import FRESH_S, fastest
 from .ids import key
 from .intake import empty_thread
 from .workers import profile
@@ -198,8 +198,8 @@ class Evals:
             ignored = [f for f in TECHNICAL_FIELDS if item.get(f) and f not in keep]
             item = {k: v for k, v in item.items() if k not in TECHNICAL_FIELDS or k in keep}
             item["cli"] = (config.worker_cli or {}).get(item.get("worker")) or "claude"
-            if item["cli"] == AUTO_CLI:  # 取近期探测回合正常、耗时最短的；没有可信结果就用 claude
-                item["cli"] = fastest(tx.kv_get("cli-probe"), config.clis, now) or "claude"
+            if item["cli"] == AUTO_CLI:  # 取探测回合正常、耗时最短的；没有可信结果就用 claude
+                item["cli"] = fastest(tx.kv_get("cli-probe"), config.clis, now, FRESH_S if config.probe_auto else None) or "claude"
         error = self._validate(item, config, now) if kind == "accept" else None
         if kind not in ("accept", "attach", "stop", "ignore"):
             error = "badKind"

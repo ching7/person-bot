@@ -13,7 +13,8 @@ from person_bot.outbox import Outbox
 from person_bot.router.relay import Relay
 from person_bot.store import set_paused
 from person_bot.tickets import Tickets
-from person_bot.views import Views, p95
+from person_bot.events import Events
+from person_bot.views import Views
 
 SECRET = "机密原文XYZ"
 NOW = 1793937600.0 + 3600  # 2026-11-06 13:00 +08:00
@@ -28,7 +29,7 @@ def env(store, tmp_path):
                                    "worktree": False}]}, c.version, "t", 0.0)
     fx = Effects(store)
     ob = Outbox(store, fx)
-    tk = Tickets(store, configs, fx, ob)
+    tk = Tickets(store, configs, fx, ob, events=Events(tmp_path / "state"))
     ev = Evals(store, configs, tk, ob)
     e = SimpleNamespace(store=store, configs=configs, effects=fx, outbox=ob, tickets=tk, evals=ev,
                         intake=Intake(store, configs, tk), relay=Relay(store), dir=str(tmp_path))
@@ -59,9 +60,10 @@ def test_home_pending_review_and_kpis(env):
     h = env.views.home()
     [p] = [p for p in h["pending"] if p["kind"] == "review"]
     assert p["ticket"]["short"] == "T-0001" and p["ticket"]["prs"]
-    assert h["today"]["tickets"] == 1 and h["today"]["router_avg"] == pytest.approx(6.0)
-    assert h["slots"] == {"auto": {"limit": 4, "used": 1}, "human": {"limit": 2, "used": 0}}
+    assert p["ticket"]["router_s"] == pytest.approx(6.0)
+    assert env.views.queue()["slots"] == {"auto": {"limit": 4, "used": 1}, "human": {"limit": 2, "used": 0}}
     assert h["health"]["state"] == "ok" and h["policy_version"] == 2
+    assert set(h) == {"pending", "health", "active", "recent_done", "clis", "evaluating", "build", "policy_version"}
 
 
 def test_home_lists_active_tickets_and_evaluating(env):
@@ -109,24 +111,156 @@ def test_health_paused(env):
     assert env.views.home()["health"]["state"] == "paused"
 
 
-def test_tickets_filters(env):
-    accept(env, "om_1")
-    accept(env, "om_2", worker="summary")
-    assert len(env.views.tickets_page({})["rows"]) == 2
-    assert [r["worker"] for r in env.views.tickets_page({"worker": "summary"})["rows"]] == ["summary"]
-    assert len(env.views.tickets_page({"search": "t-0001"})["rows"]) == 1
-    assert env.views.tickets_page({"state": "queued"})["rows"][0]["stage_label"] == "排队"
+def groups(env, **kw):
+    out = {}
+    for x in env.views.workbench(**kw)["items"]:
+        out.setdefault(x["group"], []).append(x)
+    return out
 
 
-def test_conversations_summary_only(env):
-    accept(env)
-    stranger = trig("om_s", actor="ou_stranger_long_id", addressed=Addressed.mention_bot, chat="oc_p",
-                    chat_type="p2p", thread="oc_p:om_s", at=NOW - 10)
+def test_workbench_groups_tickets_by_state_and_never_twice(env):
+    """工作台：等你处理、正在处理（含排队）、已完成；一张工单只在一组里。"""
+    waiting = accept(env, "om_1")
+    env.tickets.report(waiting, Report(ReportState.blocked, "缺权限", NOW - 100, recommend="先只读"), NOW - 100)
+    queued = accept(env, "om_2", worker="summary")
+    done = accept(env, "om_3")
+    env.tickets.report(done, Report(ReportState.ready, "好了", NOW - 50), NOW - 50)
+    g = groups(env)
+    assert [(x["kind"], x["ticket"]["id"]) for x in g["need"]] == [("blocked", waiting)]
+    assert g["need"][0]["ticket"]["recommend"] == "先只读" and g["need"][0]["chat"] == "研发群"
+    assert [x["ticket"]["id"] for x in g["queue"]] == [queued] and g["queue"][0]["ticket"]["stage_label"] == "排队"
+    assert [x["ticket"]["id"] for x in g["done"]] == [done] and g["done"][0]["ticket"]["end_reason"] == "completed"
+    ids = [x["ticket"]["id"] for x in env.views.workbench()["items"]]
+    assert sorted(ids) == sorted({waiting, queued, done})
+    row = g["done"][0]["ticket"]
+    assert row["short"] == "T-0003" and row["where"] == "研发群" and row["worker"] == "qa" and row["at"] == NOW - 50
+
+
+def test_workbench_covers_every_pending_kind_of_home(env):
+    """首页 pending 里有的，「等你处理」里一件不少；等确认的 CLI 修复另加一件。"""
+    tid = accept(env)
+    env.tickets.report(tid, Report(ReportState.ready, "好了", NOW - 100, owner_todo="给审批接口加重试",
+                                   pr="https://gitee.example.com/osc/_source/r/x/-/pull_requests/1"), NOW - 100)
+    with env.store.tx() as tx:
+        tx.kv_set("relay-dropped", [{"msg_id": "m1", "at": NOW - 5, "ref": {"ticket_id": tid}, "text": "", "kind": "report"}])
+        tx.kv_set("cli-repairs", [{"id": "R-0001", "seq": 1, "name": "codex", "fault": "登录过期", "at": NOW - 3,
+                                   "cause": "令牌失效", "commands": ["codex login"], "risk": "", "state": "pending"},
+                                  {"id": "R-0002", "seq": 2, "name": "dsh", "fault": "x", "at": NOW - 2, "cause": "",
+                                   "commands": [], "risk": "", "state": "fixed"}])
+    home = env.views.home()["pending"]
+    need = groups(env)["need"]
+    assert sorted(p["kind"] for p in home) == ["owner_todo", "relay", "review"]
+    assert sorted(x["kind"] for x in need) == ["owner_todo", "relay", "repair", "review"]
+    assert len({x["key"] for x in need}) == 4 and all(x["ticket"]["id"] == tid for x in need if x["kind"] != "repair")
+    repair = next(x for x in need if x["kind"] == "repair")
+    assert repair["repair_id"] == "R-0001" and repair["commands"] == ["codex login"] and repair["ticket"] is None
+    assert "done" not in groups(env) and "run" not in groups(env)   # 有事等本人的工单不再列到别的组
+
+
+def test_workbench_unavailable_and_outbox_items_have_no_ticket_row(env):
+    t = trig("om_u", actor=ME, addressed=Addressed.mention_bot, chat="oc_g", thread="oc_g:om_u", at=NOW - 50)
+    env.intake.receive(t, now=NOW - 50)
+    [b] = env.evals.start_ready(NOW - 49)
+    with env.store.tx() as tx:
+        row = tx.get("thread", b.thread)
+        env.evals._unavailable(tx, b.thread, row, "timeout", NOW - 40, requeue=False)
+        tx.put("thread", b.thread, row, active=0)
+        env.outbox.queue(tx, key="k1", ticket_id=None, worker=None, channel="oc_g", purpose="notice", text="x",
+                         reply_to=None, now=NOW - 30)
+    for _ in range(3):
+        env.outbox.failed("k1", "不在群里", NOW - 20)
+    need = {x["kind"]: x for x in groups(env)["need"]}
+    assert need["unavailable"]["people"] == [[env.views._who(ME), 1]] and need["unavailable"]["chat"] == "研发群"
+    assert need["outbox"]["outbox_key"] == "k1" and need["outbox"]["key"] == "outbox:k1" and need["outbox"]["error"] == "不在群里"
+
+
+def test_missed_lists_addressed_messages_without_ticket_and_no_text(env):
+    """没接的消息：找过 bot 或本人但没开工单的。普通群聊不列，开了工单的不列，不带原文。"""
+    accept(env)   # 开了工单
+    stranger = trig("om_s", actor="ou_stranger_long_id", addressed=Addressed.mention_bot, chat="oc_g",
+                    thread="oc_g:om_s", at=NOW - 10, text=SECRET)
     env.intake.receive(stranger, now=NOW - 10)
-    rows = env.views.conversations({})["rows"]
-    assert rows[0]["result"] == "已拦下" and rows[0]["where"] == "私聊" and rows[0]["who"].endswith("…")
-    assert rows[1]["result"] == "接单" and rows[1]["category"] == "咨询" and rows[1]["ticket"] == "T-0001"
-    assert rows[1]["how"] == "@bot" and rows[1]["where"] == "研发群"
+    chatter = trig("om_c", actor=ME, addressed=None, chat="oc_g", thread="oc_g:om_c", at=NOW - 9, text=SECRET)
+    env.intake.receive(chatter, now=NOW - 9)
+    owner = trig("om_o", actor=ME, addressed=Addressed.mention_owner, chat="oc_g", thread="oc_g:om_o", at=NOW - 8)
+    env.intake.receive(owner, now=NOW - 8)
+    old = trig("om_old", actor="ou_stranger_long_id", addressed=Addressed.mention_bot, chat="oc_g",
+               thread="oc_g:om_old", at=NOW - 20 * 86400)
+    env.intake.receive(old, now=NOW - 20 * 86400)
+    m = env.views.missed()
+    assert m["total"] == 2 and m["days"] == 7 and [r["id"] for r in m["rows"]] == [owner.id, stranger.id]
+    mine, theirs = m["rows"]
+    assert theirs["result"] == "已拦下" and theirs["reason"] == "不在白名单" and theirs["how"] == "@bot"
+    assert theirs["where"] == "研发群" and theirs["chat_id"] == "oc_g" and theirs["who"].endswith("…")
+    assert theirs["can_grant"] is True and theirs["can_requeue"] is False
+    assert mine["how"] == "@本人" and mine["can_grant"] is False and mine["can_requeue"] is False   # 该群仅 @bot 才接
+    assert SECRET not in json.dumps(m, ensure_ascii=False)
+    assert env.views.workbench()["missed"] == 2
+    assert env.views.missed(30)["total"] == 3
+    assert env.views.missed(30)["rows"][-1]["can_grant"] is False   # 原文已过保留期，重新处理也读不到
+
+
+def test_missed_lists_ignored_decisions_and_can_requeue(env):
+    t = trig("om_i", actor=ME, addressed=Addressed.mention_bot, chat="oc_g", thread="oc_g:om_i", at=NOW - 60)
+    env.intake.receive(t, now=NOW - 60)
+    [b] = env.evals.start_ready(NOW - 59)
+    env.evals.mark_delivered(b.eval_id, NOW - 58)
+    env.evals.decide(b.eval_id, [{"trigger_id": t.id, "kind": "ignore", "reason": "只是道谢", "category": "其他"}], NOW - 50)
+    [row] = env.views.missed()["rows"]
+    assert row["result"] == "忽略" and row["reason"] == "只是道谢" and row["can_requeue"] is True
+
+
+def test_ticket_detail_gives_text_only_for_its_own_messages_within_keep(env):
+    """来龙去脉：这张工单自己的提问给原文；过了 7 天保留期只说没有；别的消息不在里面。"""
+    tid = accept(env)
+    other = trig("om_x", actor="ou_stranger_long_id", addressed=Addressed.mention_bot, chat="oc_g",
+                 thread="oc_g:om_x", at=NOW - 500, text="别人的原文")
+    env.intake.receive(other, now=NOW - 500)
+    env.tickets.report(tid, Report(ReportState.ready, "**结论**：好了", NOW - 100), NOW - 100)
+    d = env.views.ticket(tid)
+    kinds = [e["type"] for e in d["events"]]
+    assert kinds == ["ask", "route", "reply", "report", "end"]
+    ask, route, ack, report, end = d["events"]
+    assert ack["purpose"] == "ack" and ack["text"] == "收到" and ack["sent"] == {"state": "pending", "error": None, "dm": False}
+    assert ask["text"] == SECRET and ask["me"] is True
+    assert route["label"] == "接单" and route["reason"] == "r" and route["seconds"] == pytest.approx(6.0)
+    assert report["text"] == "**结论**：好了" and report["label"] == "结果" and end["reason"] == "completed"
+    assert d["ticket"]["short"] == "T-0001" and d["ticket"]["where"] == "研发群" and d["ticket"]["build"] == ""
+    assert "别人的原文" not in json.dumps(d, ensure_ascii=False)
+    late = env.views.ticket(tid, now=NOW + 7 * 86400)
+    assert late["events"][0]["type"] == "ask" and late["events"][0]["text"] is None
+    assert SECRET not in json.dumps(late, ensure_ascii=False)
+    assert late["events"][3]["text"] == "**结论**：好了"   # 小助手自己的结果还在
+    env.intake.purge_text(NOW + 8 * 86400)
+    assert env.views.ticket(tid, now=NOW)["events"][0]["text"] is None   # 库里清掉后同样不给
+    assert env.views.ticket("nope") is None
+
+
+def test_ticket_detail_shows_replies_answers_and_pr_state(env):
+    tid = accept(env)
+    env.tickets.report(tid, Report(ReportState.progress, "在查", NOW - 300, question="用哪个分支？", recommend="release"),
+                       NOW - 300)
+    with env.store.tx() as tx:
+        env.tickets.answer(tx, tid, "用 release", NOW - 200)
+    pr = "https://gitee.example.com/osc/_source/r/x/-/pull_requests/9"
+    env.tickets.report(tid, Report(ReportState.ready, "开了 PR", NOW - 100, pr=pr), NOW - 100)
+    d = env.views.ticket(tid)
+    assert [e["type"] for e in d["events"]] == ["ask", "route", "reply", "report", "note", "report"]
+    asked, note = d["events"][3], d["events"][4]
+    assert asked["question"] == "用哪个分支？" and asked["recommend"] == "release"
+    assert asked["sent"] == {"state": "withdrawn", "error": None, "dm": True}   # 群工单的提问私聊本人；还没发出就答了，撤回
+    assert note["me"] is True and "用 release" in note["text"]
+    assert d["prs"] == [{"url": pr, "label": "!9", "state": "opened"}]
+    assert env.views.ticket(tid, now=NOW + 8 * 86400)["events"][4]["text"] is None
+
+
+def test_workbench_and_lists_never_include_text(env):
+    tid = accept(env)
+    env.tickets.report(tid, Report(ReportState.blocked, "缺权限", NOW - 100), NOW - 100)
+    out = [env.views.home(), env.views.workbench(), env.views.missed(90), env.views.queue(),
+           env.views.stats(7), env.views.config(), env.views.stats_csv(7), env.views.reviews()]
+    assert SECRET not in json.dumps(out, ensure_ascii=False)
+    assert SECRET in json.dumps(env.views.ticket(tid), ensure_ascii=False)   # 只有工单详情给原文
 
 
 def test_queue_waiting_outbox_and_duplicates(env):
@@ -137,28 +271,75 @@ def test_queue_waiting_outbox_and_duplicates(env):
     assert q["waiting"][0]["count"] == 1 and q["duplicates"] == 1 and q["router"]["attach"] == "tmux attach -t pb-router-claude"
 
 
-def test_stats_and_empty_range(env):
+def test_stats_empty_range_says_nothing_to_compare(env):
     s = env.views.stats(7)
-    assert s["kpi"]["success_rate"] is None and s["kpi"]["router_p95"] is None and len(s["daily"]) == 7
-    tid = accept(env)
-    env.tickets.report(tid, Report(ReportState.ready, "好了", NOW - 100), NOW - 100)
-    s = env.views.stats(30)
-    assert s["kpi"]["success_rate"] == 1.0 and s["by_person"][0]["key"] == "林晓" and len(s["daily"]) == 30
-    assert sum(d["tickets"] for d in s["daily"]) == 1
-    csv = env.views.stats_csv(7)
-    assert "worker" in csv and "qa" in csv
+    assert s["kpi"] == {"tickets": 0, "completed": 0, "quiet": 0, "step_in": 0, "median_s": None, "previous": {},
+                        "events_since": None}
+    assert len(s["daily"]) == 7 and not s["weekly"] and s["flow"]["asked"] == 0
+    assert len(env.views.stats(30)["daily"]) == 30
+    s = env.views.stats(90)
+    assert len(s["daily"]) == 13 and s["weekly"] and s["daily"][0]["tip"].endswith("起一周")
 
 
-def test_p95():
-    assert p95([]) is None and p95([5]) == 5 and p95(list(range(1, 101))) == 95
+def _finish(env, msg, opened, took, reason="completed", worker="qa"):
+    tid = accept(env, msg, at=opened, worker=worker)
+    with env.store.tx() as tx:
+        env.tickets.end(tx, tid, reason, env.tickets.load(tx, tid).created_at + took)
+    return tid
 
 
-def test_views_never_include_text(env):
-    tid = accept(env)
-    env.tickets.report(tid, Report(ReportState.blocked, "缺权限", NOW - 100), NOW - 100)
-    out = [env.views.home(), env.views.tickets_page({}), env.views.conversations({}), env.views.queue(),
-           env.views.stats(7), env.views.config(), env.views.stats_csv(7)]
-    assert SECRET not in json.dumps(out, ensure_ascii=False)
+def test_stats_kpis_follow_review_definitions(env):
+    """完成的工单、没再追问、主动介入、时长中位数：口径和每周复盘一致，并与上一期比。"""
+    a = _finish(env, "om_a", NOW - 3 * 3600, 60)
+    _finish(env, "om_b", NOW - 2 * 3600, 600)
+    _finish(env, "om_c", NOW - 3600, 59400, reason="stopped")   # 一张挂了 16.5 小时的：平均值会被拉高，中位数不会
+    _finish(env, "om_p1", NOW - 9 * 86400, 120)                 # 上一期
+    _finish(env, "om_first", NOW - 20 * 86400, 30)              # 更早：说明上一期开始时已有数据
+    env.tickets.events.log("followup", NOW - 3000, ticket="T-0001")
+    env.tickets.events.log("owner_step_in", NOW - 2900, ticket="T-0002")
+    env.tickets.events.log("ticket_end", NOW - 20 * 86400, ticket="T-0005")   # 事件日志在上一期之前就有
+    s = env.views.stats(7, now=NOW + 60000)
+    k = s["kpi"]
+    assert (k["tickets"], k["completed"], k["quiet"], k["step_in"], k["median_s"]) == (3, 2, 2, 1, 600)
+    assert k["previous"] == {"tickets": 1, "completed": 1, "median_s": 120, "quiet": 1, "step_in": 0, "quiet_tickets": 1}
+    assert k["events_since"] is None
+    from person_bot import review
+    week = review.summarize(env.tickets.events.read(NOW - 86400), NOW)   # 复盘对同一段事件的算法
+    assert week["tickets"] == k["tickets"] and week["completed"] == k["completed"]
+    assert week["step_in"] == k["step_in"] and week["tickets"] - week["followup"] == k["quiet"]
+    assert sum(d["tickets"] for d in s["daily"]) == 3
+    by = lambda dim: {r["key"]: (r["tickets"], r["completed"], r["median_s"]) for r in s[dim]}
+    assert by("by_chat") == {"研发群": (3, 2, 600)} and by("by_worker") == {"qa": (3, 2, 600)}
+    assert by("by_person") == {"林晓": (3, 2, 600)} and by("by_cli") == {"claude": (3, 2, 600)}
+    # 消息去向的最后一格只数「完成且没再追问」：完成的两张里 T-0001 被追问过，剩一张；一层不会比上一层多
+    assert a and s["flow"] == {"asked": 3, "accepted": 3, "missed": 0, "completed": 2, "quiet": 1}
+    csv = env.views.stats_csv(7, now=NOW + 60000)
+    assert "处理时长中位数（秒）,600" in csv and "会话,研发群,3,2,600" in csv and "类型,qa,3,2,600" in csv
+
+
+def test_stats_does_not_compare_without_earlier_data(env):
+    _finish(env, "om_a", NOW - 3600, 60)
+    _finish(env, "om_p", NOW - 9 * 86400, 60)   # 上一期中途才有第一张工单：不够比
+    assert env.views.stats(7, now=NOW)["kpi"]["previous"] == {}
+    _finish(env, "om_f", NOW - 30 * 86400, 60)
+    log = next((env.tickets.events.dir).glob("*.jsonl"))   # 事件日志是后来才开始记的：只留最近两天
+    for old in env.tickets.events.dir.glob("*.jsonl"):
+        keep = [x for x in old.read_text().splitlines() if json.loads(x)["at"] > NOW - 2 * 86400]
+        old.write_text("".join(x + "\n" for x in keep))
+    assert log.exists()
+    k = env.views.stats(7, now=NOW)["kpi"]
+    assert k["previous"] == {"tickets": 1, "completed": 1, "median_s": 60}   # 介入、追问没有那时的事件日志，不比
+    assert k["events_since"] is not None and k["events_since"] > NOW - 7 * 86400
+
+
+def test_stats_flow_counts_only_addressed_messages(env):
+    accept(env)
+    for i, how in enumerate((Addressed.mention_bot, None)):
+        env.intake.receive(trig(f"om_s{i}", actor="ou_stranger_long_id", addressed=how, chat="oc_g",
+                                thread=f"oc_g:om_s{i}", at=NOW - 10), now=NOW - 10)
+    flow = env.views.stats(7)["flow"]
+    assert (flow["asked"], flow["accepted"], flow["missed"]) == (2, 1, 1)
+    assert flow["missed"] == env.views.missed(7)["total"]   # 统计页的「没接」和工作台的列表对得上
 
 
 def test_config_view(env):
@@ -239,15 +420,14 @@ def test_health_shows_repo_error(env):
 
 def test_ticket_row_from_gitee_and_repos_status(env):
     tid = accept(env)
-    row = next(r for r in env.views.tickets_page({})["rows"] if r["id"] == tid)
-    assert row["from_gitee"] is False
+    row = lambda: next(x["ticket"] for x in env.views.workbench()["items"] if x["ticket"]["id"] == tid)
+    assert row()["from_gitee"] is False
     with env.store.tx() as tx:
         t = env.tickets.load(tx, tid)
         import dataclasses
         env.tickets.save(tx, dataclasses.replace(t, gitee_repo="a/x", directory="/elsewhere/x"))
         tx.kv_set("gitee-repos", {"at": NOW - 60, "repos": [{}, {}]})
-    row = next(r for r in env.views.tickets_page({})["rows"] if r["id"] == tid)
-    assert row["from_gitee"] is True
+    assert row()["from_gitee"] is True
     assert env.views.config()["repos"] == {"at": NOW - 60, "count": 2}
 
 
@@ -262,16 +442,6 @@ def _decide(env, kind, at, n=0):
 def _end(env, tid, at, reason="completed"):
     with env.store.tx() as tx:
         env.tickets.end(tx, tid, reason, at)
-
-
-def test_home_today_candidates_counts(env):
-    for i in range(2):
-        _decide(env, "accept", NOW - 100, i)
-    for i in range(3):
-        _decide(env, "ignore", NOW - 100, 10 + i)
-    _decide(env, "unavailable", NOW - 100, 20)
-    _decide(env, "accept", NOW - 86400, 30)  # 昨天
-    assert env.views.home()["today_candidates"] == {"accepted": 2, "ignored": 3}
 
 
 def test_recent_done_window_and_limit(env):
@@ -319,34 +489,15 @@ def test_recent_done_day_labels(env):
     assert by[older] == f"{lt.tm_mon}月{lt.tm_mday}日"
 
 
-def test_tickets_page_paginates(env):
-    for i in range(25):
-        accept(env, f"om_{i}", at=NOW - 3000 + i * 10)
-    p2 = env.views.tickets_page({"page": "2", "size": "20"})
-    assert len(p2["rows"]) == 5 and p2["total"] == 25 and p2["page"] == 2 and p2["size"] == 20
-    assert len(env.views.tickets_page({})["rows"]) == 10  # 默认每页 10 条
-    # 总数按筛选后算
-    assert env.views.tickets_page({"search": "t-0001"})["total"] == 1
-
-
-def test_conversations_paginates(env):
-    for i in range(25):
-        env.intake.receive(trig(f"om_c{i}", actor=ME, addressed=Addressed.mention_bot, chat="oc_g",
-                                thread=f"oc_g:om_c{i}", at=NOW - 1000 + i), now=NOW - 1000 + i)
-    first = env.views.conversations({})
-    assert len(first["rows"]) == 10 and first["total"] == 25
-    p2 = env.views.conversations({"page": "2", "size": "20"})
-    assert len(p2["rows"]) == 5 and p2["rows"][0]["at"] < first["rows"][-1]["at"]
-
-
-def test_page_params_clamped(env):
-    accept(env)
-    for fn in (env.views.tickets_page, env.views.conversations):
-        r = fn({"size": "1000", "page": "abc"})
-        assert r["size"] == 100 and r["page"] == 1
-        r = fn({"size": "0", "page": "-3"})
-        assert r["size"] == 1 and r["page"] == 1
-        assert fn({"size": "x"})["size"] == 10
+def test_workbench_lists_all_recent_tickets_newest_done_first(env):
+    """列表不翻页：90 天内的工单都在，已完成按结束时间倒序；更早结束的不再列。"""
+    ids = [accept(env, f"om_{i}", at=NOW - 3000 + i * 10) for i in range(25)]
+    for i, tid in enumerate(ids):
+        _end(env, tid, NOW - 2000 + i)
+    old = accept(env, "om_old", at=NOW - 100 * 86400)
+    _end(env, old, NOW - 99 * 86400)
+    done = groups(env)["done"]
+    assert [x["ticket"]["id"] for x in done] == ids[::-1]
 
 
 def test_fill_user_names_and_who(env):
@@ -423,14 +574,8 @@ def test_config_lists_groups_with_facts_settings_and_recent_tickets(env):
     assert data["groups_reconcile"]["ok"] is True
 
 
-def test_conversation_rows_carry_group_chat_for_linking(env):
-    accept(env)
-    rows = env.views.conversations({})["rows"]
-    assert rows and rows[0]["chat"] == "oc_g"
-
-
 def test_owner_todo_shows_in_pending_until_owner_replies_done_in_dm(env):
-    """worker 留给本人的事：进后台「待处理」；本人私聊回「已处理」后消失，并收到一句回执。"""
+    """worker 留给本人的事：进后台「工作台」；本人私聊回「已处理」后消失，并收到一句回执。"""
     from conftest import trig
     from person_bot.model import Addressed, Report, ReportState
     t0 = trig("om_todo", actor=ME, addressed=Addressed.mention_bot)
@@ -473,8 +618,10 @@ def test_owner_dm_quick_replies_pick_one_of_two_options(env, said, choice):
     assert len(released) == (1 if choice == 0 else 0)
 
 
-def test_home_carries_page_build_for_auto_reload(env):
-    assert env.views.home(1.0)["build"] > 0
+def test_workbench_carries_page_build_and_version_for_auto_reload(env):
+    from person_bot import version
+    w = env.views.workbench(1.0)
+    assert w["build"] > 0 and w["version"] == {"text": version.TEXT, "stale": False}
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
